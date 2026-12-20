@@ -7,11 +7,9 @@ star-aligned to a reference and added to a running accumulator, so the displayed
 image grows cleaner (SNR ∝ √N) in real time.
 
 ``LiveStacker`` is self-contained and hardware-free — feed it raw image arrays
-(nested lists from ALPACA, or ndarrays). Alignment is translation-only via a
-RANSAC-style asterism vote over detected stars, which handles the frame-to-frame
-drift of an unguided alt-az mount. Field *rotation* (also present on alt-az
-mounts over long runs) is not corrected; keep individual stacking runs short, or
-re-seed the reference periodically, until rotation handling is added.
+(nested lists from ALPACA, or ndarrays). Alignment fits a rotation plus a
+translation with a RANSAC-style vote over pairs of detected stars, which handles
+both the frame-to-frame drift and the field rotation of an unguided alt-az mount.
 
 Typical use::
 
@@ -69,54 +67,107 @@ def _detect_stars(data: np.ndarray, fwhm: float, threshold_sigma: float,
     return np.column_stack([xs[order], ys[order], flux[order]]).astype(np.float32)
 
 
-def estimate_translation(ref: np.ndarray, cur: np.ndarray,
-                         tolerance_px: float = 2.0,
-                         max_candidates: int = 25) -> Optional[tuple]:
+# A rotation below this is indistinguishable from pure drift. Above it the fit
+# has an extra free parameter, so it takes one more matching star to trust it.
+_ROTATION_FREE_DEG = 0.1
+
+
+def _match(ref: np.ndarray, moved: np.ndarray, tolerance_px: float) -> tuple:
+    """Indices (into ``moved``, into ``ref``) of stars within tolerance."""
+    d2 = ((moved[:, None, :] - ref[None, :, :]) ** 2).sum(axis=2)
+    nearest = d2.argmin(axis=1)
+    keep = np.flatnonzero(d2[np.arange(len(moved)), nearest] <= tolerance_px ** 2)
+    return keep, nearest[keep]
+
+
+def _fit_rigid(src: np.ndarray, dst: np.ndarray) -> tuple:
+    """Least-squares (angle_rad, translation) mapping ``src`` points onto ``dst``."""
+    src_mid, dst_mid = src.mean(axis=0), dst.mean(axis=0)
+    a, b = src - src_mid, dst - dst_mid
+    angle = math.atan2(float((a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0]).sum()),
+                       float((a * b).sum()))
+    return angle, dst_mid - _rotation(angle) @ src_mid
+
+
+def _rotation(angle: float) -> np.ndarray:
+    c, s = math.cos(angle), math.sin(angle)
+    return np.array([[c, -s], [s, c]])
+
+
+def estimate_transform(ref: np.ndarray, cur: np.ndarray,
+                       tolerance_px: float = 2.0,
+                       max_candidates: int = 40,
+                       min_baseline_px: float = 50.0) -> Optional[tuple]:
     """
-    Estimate the (dx, dy) translation that maps ``cur`` star positions onto ``ref``.
+    Estimate the rotation + translation that maps ``cur`` stars onto ``ref``.
 
-    RANSAC-style vote: each (ref_i − cur_j) for the brightest stars is a candidate
-    translation; the true one is the candidate with the most agreeing star pairs.
-    Returns (dx, dy, n_inliers) or None if no consistent translation is found.
+    Each pair of bright current stars matched to an equally separated pair of
+    reference stars proposes a transform; the one most stars agree with wins and
+    is then refined by least squares. Returns (angle_rad, (tx, ty), n_inliers)
+    with ``ref = R(angle) @ cur + t``, or None if nothing can be proposed.
     """
-    if len(ref) < 2 or len(cur) < 2:
-        return None
-    r = ref[:max_candidates, :2]
-    c = cur[:max_candidates, :2]
-
-    best = None  # (n_inliers, dx, dy)
-    tol2 = tolerance_px * tolerance_px
-    for ri in range(len(r)):
-        for ci in range(len(c)):
-            dx = float(r[ri, 0] - c[ci, 0])
-            dy = float(r[ri, 1] - c[ci, 1])
-            # Shift all current stars by this candidate and count matches to ref.
-            shifted = c + (dx, dy)
-            n = 0
-            for s in shifted:
-                d2 = ((r - s) ** 2).sum(axis=1)
-                if d2.min() <= tol2:
-                    n += 1
-            if best is None or n > best[0]:
-                best = (n, dx, dy)
-
-    if best is None or best[0] < 2:
+    r = np.asarray(ref[:max_candidates, :2], dtype=np.float64)
+    c = np.asarray(cur[:max_candidates, :2], dtype=np.float64)
+    if len(r) < 2 or len(c) < 2:
         return None
 
-    # Refine: match inliers and take the median residual for sub-pixel accuracy.
-    n_in, dx, dy = best
-    shifted = c + (dx, dy)
-    res = []
-    for j, s in enumerate(shifted):
-        d2 = ((r - s) ** 2).sum(axis=1)
-        k = int(d2.argmin())
-        if d2[k] <= tol2:
-            res.append((r[k, 0] - c[j, 0], r[k, 1] - c[j, 1]))
-    if res:
-        res = np.asarray(res)
-        dx = float(np.median(res[:, 0]))
-        dy = float(np.median(res[:, 1]))
-    return dx, dy, n_in
+    ri, rj = np.triu_indices(len(r), 1)
+    ci, cj = np.triu_indices(len(c), 1)
+    # Either end of a reference pair may correspond to the first current star.
+    ri, rj = np.concatenate([ri, rj]), np.concatenate([rj, ri])
+    r_vec, c_vec = r[rj] - r[ri], c[cj] - c[ci]
+    r_len = np.hypot(r_vec[:, 0], r_vec[:, 1])
+    c_len = np.hypot(c_vec[:, 0], c_vec[:, 1])
+    order = np.argsort(r_len)
+    lo = np.searchsorted(r_len[order], c_len - 2 * tolerance_px, side="left")
+    hi = np.searchsorted(r_len[order], c_len + 2 * tolerance_px, side="right")
+    counts = np.where(c_len >= min_baseline_px, hi - lo, 0)
+    if not counts.sum():
+        return None
+    c_pair = np.repeat(np.arange(len(c_len)), counts)
+    r_pair = order[np.concatenate([np.arange(a, b) for a, b, n in
+                                   zip(lo, hi, counts) if n])]
+
+    angle = (np.arctan2(r_vec[r_pair, 1], r_vec[r_pair, 0])
+             - np.arctan2(c_vec[c_pair, 1], c_vec[c_pair, 0]))
+    cos, sin = np.cos(angle), np.sin(angle)
+    # Anchor on the pair midpoints, which halves the centroid noise.
+    c_mid = (c[ci] + c[cj])[c_pair] / 2
+    r_mid = (r[ri[r_pair]] + r[rj[r_pair]]) / 2
+    tx = r_mid[:, 0] - (cos * c_mid[:, 0] - sin * c_mid[:, 1])
+    ty = r_mid[:, 1] - (sin * c_mid[:, 0] + cos * c_mid[:, 1])
+
+    scores = np.empty(len(angle), dtype=np.int64)
+    for k in range(0, len(angle), 1024):
+        part = slice(k, k + 1024)
+        x = (np.outer(cos[part], c[:, 0]) - np.outer(sin[part], c[:, 1])
+             + tx[part, None])
+        y = (np.outer(sin[part], c[:, 0]) + np.outer(cos[part], c[:, 1])
+             + ty[part, None])
+        d2 = (x[:, :, None] - r[:, 0]) ** 2 + (y[:, :, None] - r[:, 1]) ** 2
+        scores[part] = (d2.min(axis=2) <= tolerance_px ** 2).sum(axis=1)
+
+    best = int(scores.argmax())
+    theta, shift = float(angle[best]), np.array([tx[best], ty[best]])
+    for _ in range(2):
+        cur_idx, ref_idx = _match(r, c @ _rotation(theta).T + shift, tolerance_px)
+        if len(cur_idx) < 2:
+            break
+        theta, shift = _fit_rigid(c[cur_idx], r[ref_idx])
+    n_in = len(_match(r, c @ _rotation(theta).T + shift, tolerance_px)[0])
+    theta = math.atan2(math.sin(theta), math.cos(theta))
+    return theta, (float(shift[0]), float(shift[1])), n_in
+
+
+def _align(data: np.ndarray, angle: float, shift: tuple) -> np.ndarray:
+    """Resample ``data`` into the reference frame (``ref = R @ cur + shift``)."""
+    from scipy.ndimage import affine_transform
+    # ndimage wants the output→input map in (row, col) = (y, x) ordering.
+    c, s = math.cos(angle), math.sin(angle)
+    matrix = np.array([[c, -s], [s, c]])
+    offset = -matrix @ np.array([shift[1], shift[0]])
+    return affine_transform(data, matrix, offset=offset, order=1,
+                            mode="constant", cval=0.0)
 
 
 class LiveStacker:
@@ -142,6 +193,7 @@ class LiveStacker:
         self.frames_total = 0
         self.frames_rejected = 0
         self.last_offset = (0.0, 0.0)
+        self.last_rotation_deg = 0.0
         self.last_inliers = 0
 
     def reset(self) -> None:
@@ -151,6 +203,7 @@ class LiveStacker:
         self.frames_total = 0
         self.frames_rejected = 0
         self.last_offset = (0.0, 0.0)
+        self.last_rotation_deg = 0.0
         self.last_inliers = 0
 
     def add_frame(self, image_array) -> dict:
@@ -158,7 +211,8 @@ class LiveStacker:
         Align ``image_array`` to the reference and add it to the stack.
 
         Returns a status dict: {accepted, reason, frames_stacked, frames_total,
-        offset, inliers, snr_gain}.
+        offset, rotation_deg, inliers, snr_gain}. ``offset`` is how far the
+        image centre moved.
         """
         self.frames_total += 1
         try:
@@ -179,6 +233,7 @@ class LiveStacker:
             self._accum = data.astype(np.float64)
             self.frames_stacked = 1
             self.last_offset = (0.0, 0.0)
+            self.last_rotation_deg = 0.0
             self.last_inliers = len(stars)
             return self._status(True, "reference frame")
 
@@ -186,26 +241,31 @@ class LiveStacker:
             self.frames_rejected += 1
             return self._status(False, "frame size differs from reference")
 
-        est = estimate_translation(self._ref_stars, stars,
-                                   tolerance_px=self.match_tolerance_px)
-        if est is None or est[2] < self.min_inliers:
+        est = estimate_transform(self._ref_stars, stars,
+                                 tolerance_px=self.match_tolerance_px)
+        angle, shift, inliers = est if est else (0.0, (0.0, 0.0), 0)
+        needed = self.min_inliers
+        if abs(math.degrees(angle)) > _ROTATION_FREE_DEG:
+            needed += 1
+        if inliers < needed:
             self.frames_rejected += 1
-            return self._status(False, "alignment failed (too few matching stars)")
+            return self._status(
+                False,
+                f"alignment failed (too few matching stars: {len(stars)} detected, "
+                f"best {inliers} matched, need {needed})",
+            )
 
-        dx, dy, inliers = est
+        centre = np.array([data.shape[1] - 1, data.shape[0] - 1]) / 2.0
+        dx, dy = (float(v) for v in _rotation(angle) @ centre + shift - centre)
         if not (math.isfinite(dx) and math.isfinite(dy)) or \
                 abs(dx) > self.max_offset_px or abs(dy) > self.max_offset_px:
             self.frames_rejected += 1
             return self._status(False, f"offset out of range ({dx:.1f},{dy:.1f})")
 
-        # Shift current frame by (dx, dy) to register it onto the reference, then
-        # accumulate. scipy shift order=1 = bilinear (sub-pixel, fast).
-        from scipy.ndimage import shift as ndi_shift
-        # ndimage uses (row, col) = (y, x) ordering.
-        aligned = ndi_shift(data, shift=(dy, dx), order=1, mode="constant", cval=0.0)
-        self._accum += aligned
+        self._accum += _align(data, angle, shift)
         self.frames_stacked += 1
         self.last_offset = (round(dx, 2), round(dy, 2))
+        self.last_rotation_deg = round(math.degrees(angle), 3)
         self.last_inliers = inliers
         return self._status(True, "stacked")
 
@@ -340,6 +400,7 @@ class LiveStacker:
             "frames_total": self.frames_total,
             "frames_rejected": self.frames_rejected,
             "offset": self.last_offset,
+            "rotation_deg": self.last_rotation_deg,
             "inliers": self.last_inliers,
             "snr_gain": round(self.snr_gain(), 2),
         }

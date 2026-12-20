@@ -5029,9 +5029,10 @@ def _run_stacking_bg(
                 # Align and co-add luminance: shifting a mosaic mixes colours.
                 img = bayer_luminance(img, camera_number(_cam, "maxadu"))
             info = stacker.add_frame(img)
-            logger.info("Live stacking: frame %d/%d — %s (stacked=%d offset=%s)",
+            logger.info("Live stacking: frame %d/%d — %s "
+                        "(stacked=%d offset=%s rotation=%s°)",
                         i + 1, n_frames, info["reason"], info["frames_stacked"],
-                        info["offset"])
+                        info["offset"], info.get("rotation_deg"))
 
             # Refresh the preview periodically (and on the final frame).
             if stacker.frames_stacked and (
