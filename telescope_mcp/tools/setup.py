@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import time
 
+from ..guard import READ_ONLY
 from ..client import AgentClient, ApiError, CloudClient, encode_path
 from ..guest_link import LINKED, link_guest
 from .star_catalog import CATALOG_CHOICES, catalog_installed, install_catalog
@@ -366,7 +367,7 @@ def register(server, agent: AgentClient, client: CloudClient) -> None:
             _ensure_star_catalog(result)
         return result
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def diagnose(node_id: str = "") -> dict:
         """Everything needed to work out why something is wrong, in one call.
 
@@ -377,7 +378,7 @@ def register(server, agent: AgentClient, client: CloudClient) -> None:
         return _diagnose(agent, client, node_id)
 
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def network_help() -> dict:
         """Why the telescope cannot be found, and what to check.
 
@@ -496,7 +497,7 @@ def register_standalone(server, agent: AgentClient) -> None:
     to something they have deliberately not joined.
     """
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def diagnose() -> dict:
         """Everything needed to work out why something is wrong, in one call.
 

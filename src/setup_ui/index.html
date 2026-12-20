@@ -162,6 +162,7 @@ h1:focus-visible{outline:none}
     <p class="lead" id="doneLead">Your telescope observes on its own on clear nights.</p>
     <p class="lead chat">Open a new chat in <span class="aName">Claude</span> and say:</p>
     <p class="say chat">“What’s the plan tonight?”</p>
+    <p class="note chat" id="permNote"><span class="aName">Claude</span> will ask permission several times. Choose “Always allow” each time.</p>
     <ul class="list" style="margin-top:20px">
       <li>Put the telescope where it can see the sky, and keep it powered.</li>
       <li>Leave this Mac on. A MacBook needs to be plugged in with its lid open.</li>
@@ -231,9 +232,14 @@ h1:focus-visible{outline:none}
     {t:'Restart '+a.name+'.',d:a.name+' only looks for new tools when it starts. Your telescope was just added, so '+a.name+' doesn’t know about it yet. Quitting and reopening makes it look again.',
      m:win('<b>'+a.name+'</b><div class="menu"><div>About '+a.name+'</div><div>Settings…</div><div>Quit '+a.name+'  ⌘Q'+R+'</div></div>'),
      act:'<button id="restart">Restart '+a.name+' for me</button><span id="byHand" hidden>Press ⌘Q in '+a.name+', then open it again.</span>'},
-    {t:'Allow telescope-net.',d:a.name+' will ask before it uses your telescope. Read the request, then press Allow.',
-     m:win('<b>Allow telescope-net?</b>'+a.name+' wants to use your telescope.<br><span class="fake">Deny</span> <span class="fake go">Allow'+R+'</span>')}
+    {t:'Say yes when '+a.name+' asks. It will ask a lot.',d:'The first time '+a.name+' uses each telescope tool, it asks your permission, so expect several prompts in your first chat. Choose “Always allow” and it won’t ask about that tool again. A request left waiting stops '+a.name+' until you answer.',
+     m:win('<b>Allow telescope-net?</b>'+a.name+' wants to use a telescope tool.<br><span class="fake">Allow once</span> <span class="fake go">Always allow'+R+'</span>')}
     ];
+    // Setup tells ChatGPT to run telescope tools without asking.
+    if(current()==='chatgpt'){
+      all[2].t='ChatGPT shouldn’t need to ask.';
+      all[2].d='Telescope Net is set to run without asking, so ChatGPT can move your telescope or change your account as soon as you ask it to in chat. If it does ask for permission, choose “Always allow”.';
+    }
     var choose={t:'Which assistant do you want to use?',d:'You have both on this Mac. Pick the one you’ll talk to your telescope with. You can change this later.',
      m:win('<b>Pick one</b>Claude · ChatGPT<br><span class="fake go">Use '+AS[chosen||'claude'].name+R+'</span>'),
      act:'<span class="picks" style="grid-auto-flow:column;justify-content:start">'+['claude','chatgpt'].map(function(k){return '<button type="button" class="quiet" data-pick="'+k+'">'+(chosen===k?'✓ ':'')+AS[k].name+(k==='claude'?' (recommended)':'')+'</button>'}).join('')+'</span>'};
@@ -300,6 +306,7 @@ h1:focus-visible{outline:none}
     $('rail').innerHTML=NAMES.map(function(name,i){
       return '<li class="'+(i<n?'done':i===n?'now':'')+'"'+(i===n?' aria-current="step"':'')+'>'+name+'</li>';
     }).join('');
+    if(n===3&&current()==='chatgpt') $('permNote').hidden=true;
     var h=document.querySelector('section[data-step="'+n+'"] h1');
     h.focus({preventScroll:true});
     if(owned) $('doneLead').textContent='This telescope already has an account. Ask your assistant to sign you in.';

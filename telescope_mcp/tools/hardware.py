@@ -11,6 +11,7 @@ from __future__ import annotations
 import math
 import time
 
+from ..guard import READ_ONLY
 from ..client import AgentClient
 from ..guard import (GuardError, require_confirmation, require_non_production,
                      untrusted)
@@ -47,7 +48,7 @@ def register(server, agent: AgentClient) -> None:
 
     # ── Status and diagnosis ──────────────────────────────────────────────
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def whats_next() -> dict:
         """What this member should do right now, and what happens after it.
 
@@ -62,7 +63,7 @@ def register(server, agent: AgentClient) -> None:
         """
         return agent.get("/api/next-step")
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def node_status() -> dict:
         """Full status of the node on this computer.
 
@@ -78,7 +79,7 @@ def register(server, agent: AgentClient) -> None:
 
     # ── Control lock: one agent drives the scope at a time ───────────────
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def node_control_lock() -> dict:
         """Who is driving this telescope right now, if anyone.
 
@@ -117,13 +118,13 @@ def register(server, agent: AgentClient) -> None:
         return agent.post("/api/control/release",
                           {"force": bool(force), "reason": reason})
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def node_logs(lines: int = 200) -> dict:
         """Recent node agent log lines — the first thing to read when something broke."""
         return untrusted(agent.get("/api/logs/recent", {"lines": int(lines)}),
                          "node agent log file")
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def node_commissioning() -> dict:
         """Commissioning progress: the checks a new telescope must pass."""
         return agent.get("/api/commissioning")
@@ -134,12 +135,12 @@ def register(server, agent: AgentClient) -> None:
         require_confirmation(confirm, "restart commissioning")
         return agent.post("/api/commissioning/restart")
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def node_safety() -> dict:
         """Current safety verdict and why: sun position, weather, horizon mask."""
         return agent.get("/api/safety")
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def node_photometry() -> dict:
         """Photometry pipeline state and queue depth.
 
@@ -175,7 +176,7 @@ def register(server, agent: AgentClient) -> None:
             body["auid"] = au
         return agent.post("/api/photometry/enqueue", body, timeout=30.0)
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def node_photometry_queue() -> dict:
         """Photometry queue in processing order: priority, age, target.
 
@@ -222,7 +223,7 @@ def register(server, agent: AgentClient) -> None:
             body["match"] = match.strip()
         return agent.post("/api/photometry/queue/prioritize", body, timeout=30.0)
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def node_aavso() -> dict:
         """AAVSO export status on this node.
 
@@ -265,7 +266,7 @@ def register(server, agent: AgentClient) -> None:
             require_confirmation(confirm, "submit an observation to AAVSO")
         return agent.post("/api/aavso/submit", body, timeout=120.0)
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def node_config() -> dict:
         """This node's parsed config.yaml.
 
@@ -275,23 +276,23 @@ def register(server, agent: AgentClient) -> None:
         # Masked here too: an older agent may still send them in the clear.
         return redact(agent.get("/api/config/parsed"))
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def node_filter_get() -> dict:
         """Filter wheel position and filter names, or why there is no wheel."""
         return agent.get("/api/filter")
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def node_events(limit: int = 50) -> dict:
         """Recent events recorded by the node agent."""
         return untrusted(agent.get("/api/events", {"limit": int(limit)}),
                          "node agent event log")
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def node_history(limit: int = 50) -> dict:
         """Images this node has captured, newest first."""
         return agent.get("/api/history", {"limit": int(limit)})
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def node_fits_list(limit: int = 50, date: str = "", object: str = "") -> dict:
         """FITS frames on disk on this node, newest first.
 
@@ -307,7 +308,7 @@ def register(server, agent: AgentClient) -> None:
 
     # ── Cloud identity ────────────────────────────────────────────────────
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def node_identity() -> dict:
         """Whether this node is registered with the cloud, and as which node_id.
 
@@ -323,7 +324,7 @@ def register(server, agent: AgentClient) -> None:
             "has_api_key": bool(result.get("api_key")),
         }
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def node_cloud_state() -> dict:
         """This node's cloud connection state and pairing token, if pairing."""
         result = agent.get("/api/cloud")
@@ -347,7 +348,7 @@ def register(server, agent: AgentClient) -> None:
 
     # ── Telescope discovery and connection ────────────────────────────────
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def node_discover_alpaca() -> dict:
         """Broadcast an ALPACA discovery request and list every telescope that answers."""
         return agent.post("/api/discover", timeout=20.0)
@@ -397,7 +398,7 @@ def register(server, agent: AgentClient) -> None:
         require_non_production("change telescope tracking")
         return agent.post("/api/telescope/tracking", {"enabled": bool(enabled)})
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def node_mount_site_time() -> dict:
         """Read-only: the mount's own clock and site, and how far off they are.
 
@@ -426,7 +427,7 @@ def register(server, agent: AgentClient) -> None:
         """
         return agent.post("/api/telescope/site-time/sync", timeout=60.0)
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def node_site() -> dict:
         """The observatory site in use and where it came from.
 
@@ -596,7 +597,7 @@ def register(server, agent: AgentClient) -> None:
                         "elapsed_s": last.get("elapsed_s")}
         return {**started, **_pending_exposure(req, last)}
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def node_exposure_result(request_id: str) -> dict:
         """The result of a node_expose that returned before its FITS was saved.
 
@@ -675,7 +676,7 @@ def register(server, agent: AgentClient) -> None:
         require_non_production("run autofocus")
         return agent.post("/api/focus/auto")
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def node_autofocus_status() -> dict:
         """Progress of the autofocus run."""
         return agent.get("/api/focus/auto/status")
@@ -691,7 +692,7 @@ def register(server, agent: AgentClient) -> None:
         """
         return agent.delete("/api/focus/auto")
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def node_focuser_status() -> dict:
         """Current focuser position, and where the last autofocus started."""
         return agent.get("/api/focus/position")
@@ -716,7 +717,7 @@ def register(server, agent: AgentClient) -> None:
         return agent.post("/api/center/run", {"ra": ra_hours, "dec": dec_deg},
                           timeout=120.0)
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def node_center_status() -> dict:
         """Progress of the centring run.
 
@@ -742,7 +743,7 @@ def register(server, agent: AgentClient) -> None:
         """
         return agent.delete("/api/center/run")
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def node_horizon_mask() -> dict:
         """The node's horizon mask — the altitude profile it refuses to slew below."""
         return agent.get("/api/safety/horizon-mask")
@@ -753,7 +754,7 @@ def register(server, agent: AgentClient) -> None:
         require_non_production("run a horizon scan")
         return agent.post("/api/safety/horizon-scan")
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def node_horizon_scan_status() -> dict:
         """Progress of the horizon scan."""
         return agent.get("/api/safety/horizon-scan/status")
@@ -783,7 +784,7 @@ def register(server, agent: AgentClient) -> None:
         require_non_production("resync the observing schedule from cloud")
         return agent.post("/api/schedule/resync", timeout=60.0)
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def node_schedule_status() -> dict:
         """Progress through tonight's schedule.
 
@@ -806,7 +807,7 @@ def register(server, agent: AgentClient) -> None:
         body: dict = {"reason": (reason or "re-armed from MCP for directed work")[:200]}
         return agent.post("/api/standdown/rearm", body)
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def node_standdown_status() -> dict:
         """Whether the node is stood down, by what, and whether tonight is observing."""
         return agent.get("/api/standdown")

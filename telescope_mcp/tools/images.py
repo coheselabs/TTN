@@ -13,19 +13,20 @@ from __future__ import annotations
 
 from mcp.server.mcpserver.utilities.types import Image
 
+from ..guard import READ_ONLY
 from ..client import AgentClient, ApiError
 from ..guard import require_non_production
 
 
 def register(server, agent: AgentClient) -> None:
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def last_image() -> Image:
         """The most recent frame this telescope captured."""
         data, mime = agent.get_bytes("/api/image")
         return Image(data=data, format=_fmt(mime))
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def stacked_preview() -> Image:
         """The live-stacked image built up over tonight's exposures.
 
@@ -35,7 +36,7 @@ def register(server, agent: AgentClient) -> None:
         data, mime = agent.get_bytes("/api/stack/preview")
         return Image(data=data, format=_fmt(mime))
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def imaging_status() -> dict:
         """Whether the telescope is imaging right now, and what it is on.
 
@@ -46,7 +47,7 @@ def register(server, agent: AgentClient) -> None:
         """
         return agent.get("/api/imaging/status")
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def stack_status() -> dict:
         """How the live stack is progressing: frames in, frames kept, alignment."""
         return agent.get("/api/stack/status")
@@ -97,7 +98,7 @@ def register(server, agent: AgentClient) -> None:
             body["target_name"] = tn
         return agent.post("/api/stack/export", body)
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def imaging_targets(search: str = "", limit: int = 20,
                         reachable_now: bool = False) -> dict:
         """Objects worth imaging, best first, from the node's own catalogue.
@@ -154,12 +155,12 @@ def register(server, agent: AgentClient) -> None:
                            f"resumes afterwards. Check imaging_status, or ask "
                            f"for the stacked preview once frames come in.")}
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def image_history(limit: int = 24) -> dict:
         """Images captured on this node, newest first, with their metadata."""
         return agent.get("/api/history", {"limit": int(limit)})
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def tonight_results() -> dict:
         """What tonight produced: what ran, what was measured, what was imaged.
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import time
 
+from ..guard import READ_ONLY
 from ..client import ApiError, CloudClient, encode_path
 from ..guard import require_confirmation, untrusted
 
@@ -145,7 +146,7 @@ def register(server, client: CloudClient) -> None:
             client.set_token(None)
         return {"signed_in": False}
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def auth_status() -> dict:
         """Whether this conversation currently holds a valid member session.
 
@@ -186,22 +187,22 @@ def register(server, client: CloudClient) -> None:
 
     # ── Member profile and totals ─────────────────────────────────────────
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def member_me() -> dict:
         """The signed-in member's profile: name, email, join date, role."""
         return client.get("/me")
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def member_stats() -> dict:
         """Lifetime contribution totals: observations, nights, targets, AAVSO submissions."""
         return client.get("/me/stats")
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def member_timeline() -> dict:
         """Chronological feed of this member's contributions and milestones."""
         return client.get("/me/timeline")
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def member_highlights() -> dict:
         """Unread highlight cards — notable things the member's telescopes did."""
         return client.get("/me/highlights")
@@ -213,7 +214,7 @@ def register(server, client: CloudClient) -> None:
 
     # ── Telescopes ────────────────────────────────────────────────────────
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def member_list_nodes() -> dict:
         """Every telescope linked to this account, with status and last-seen time.
 
@@ -223,7 +224,7 @@ def register(server, client: CloudClient) -> None:
         """
         return client.get("/me/nodes")
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def member_node_live(node_id: str) -> dict:
         """Live detail for one telescope: current phase, target, conditions, queue depth."""
         return client.get(f"/me/nodes/{encode_path(node_id)}/live")
@@ -323,34 +324,34 @@ def register(server, client: CloudClient) -> None:
 
     # ── Observations and science ──────────────────────────────────────────
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def member_observations(days: int = 90, limit: int = 200) -> dict:
         """This member's photometric observations over the last `days`."""
         return client.get("/me/observations", {"days": days, "limit": limit})
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def member_nights(limit: int = 30) -> dict:
         """Per-night summaries across all of this member's telescopes, newest first."""
         return client.get("/me/nights", {"limit": limit})
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def member_contributions() -> dict:
         """Frames and measurements this member contributed to the network."""
         return client.get("/me/contributions")
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def member_discoveries() -> dict:
         """Open Aperture: discovery candidates this member's telescopes helped find."""
         return client.get("/me/discoveries")
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def member_incidents() -> dict:
         """Faults reported by this member's telescopes (failed solves, mount errors)."""
         return client.get("/me/incidents")
 
     # ── Notifications ─────────────────────────────────────────────────────
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def member_notifications(limit: int = 50) -> dict:
         """Notifications with the unread count."""
         return client.get("/me/notifications", {"limit": limit})
@@ -386,7 +387,7 @@ def register(server, client: CloudClient) -> None:
             body["notes"] = notes
         return client.post("/me/science-program-suggestions", body)
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def help_session() -> dict:
         """Support contact details, remaining help-chat quota, and chat history."""
         result = client.get("/me/help")

@@ -87,7 +87,7 @@ def _status(**kwargs):
     registered = {}
 
     class _Server:
-        def tool(self):
+        def tool(self, **_):
             def wrap(fn):
                 registered[fn.__name__] = fn
                 return fn

@@ -9,12 +9,13 @@ All read-only, so they are safe to run unattended against production.
 
 from __future__ import annotations
 
+from ..guard import READ_ONLY
 from ..client import ApiError, CloudClient, encode_path
 
 
 def register(server, client: CloudClient) -> None:
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def fleet_integrity_check() -> dict:
         """Run every fleet-integrity check and report what is broken.
 
@@ -28,7 +29,7 @@ def register(server, client: CloudClient) -> None:
         """
         return client.get("/admin/fleet-integrity", admin=True)
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def node_identity_snapshot(node_id: str) -> dict:
         """Capture a node's identity and history for before/after comparison.
 
@@ -64,7 +65,7 @@ def register(server, client: CloudClient) -> None:
             "owned_by_this_member": owned is not None,
         }
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def assert_identity_stable(node_id: str, before: dict) -> dict:
         """Compare a node against an earlier node_identity_snapshot.
 
@@ -95,7 +96,7 @@ def register(server, client: CloudClient) -> None:
             "after": after,
         }
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def node_incidents(node_id: str = "") -> dict:
         """Structured incidents (failed solves, mount faults, upload errors).
 
@@ -108,7 +109,7 @@ def register(server, client: CloudClient) -> None:
             return {"node_id": node_id, "incidents": items}
         return client.get("/me/incidents")
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def pipeline_status() -> dict:
         """Where the network's data currently sits between capture and AAVSO.
 

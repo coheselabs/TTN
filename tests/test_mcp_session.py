@@ -329,7 +329,7 @@ class BrowserAuthLinkBindsSessionTest(unittest.TestCase):
         class _Server:
             def __init__(self):
                 self.tools = {}
-            def tool(self):
+            def tool(self, **_):
                 def deco(fn):
                     self.tools[fn.__name__] = fn
                     return fn

@@ -13,6 +13,7 @@ always one call away.
 
 from __future__ import annotations
 
+from ..guard import READ_ONLY
 from ..client import AgentClient, ApiError, CloudClient, encode_path
 from ..guard import require_confirmation
 
@@ -128,7 +129,7 @@ def _aavso_accept_refusal(agent: AgentClient | None,
 
 def register(server, client: CloudClient, agent: AgentClient | None = None) -> None:
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def tonight(node_id: str = "", date: str = "") -> dict:
         """What each telescope is doing tonight, and whether anyone decided it.
 

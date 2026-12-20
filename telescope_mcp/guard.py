@@ -18,6 +18,7 @@ import os
 from typing import Any
 
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ToolAnnotations
 
 #: Environments a destructive tool may target, least to most dangerous.
 ENVIRONMENTS = ("sim", "staging", "production")
@@ -27,6 +28,11 @@ _ENV_VAR = "TELESCOPE_MCP_ENV"
 
 #: Escape hatch for the day production writes are deliberately wanted.
 _OVERRIDE_VAR = "TELESCOPE_MCP_ALLOW_PRODUCTION_WRITES"
+
+#: Marks a tool that only looks things up. Claude lists these apart from the
+#: rest, so a member can allow all of them in one go. Never put it on a tool
+#: that moves hardware or changes a setting, a file or the account.
+READ_ONLY = ToolAnnotations(read_only_hint=True)
 
 
 class GuardError(ToolError):

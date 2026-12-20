@@ -9,6 +9,7 @@ on the target environment.
 
 from __future__ import annotations
 
+from ..guard import READ_ONLY
 from ..client import CloudClient, encode_path
 from ..guard import require_confirmation, require_non_production, untrusted
 
@@ -66,7 +67,7 @@ def register(server, client: CloudClient) -> None:
 
     # ── Scoring and calibration ───────────────────────────────────────────
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def admin_calibration_models() -> dict:
         """Photometric calibration models and their versions."""
         return client.get("/admin/calibration/models", admin=True)
@@ -85,7 +86,7 @@ def register(server, client: CloudClient) -> None:
 
     # ── AAVSO ─────────────────────────────────────────────────────────────
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def admin_aavso_batches() -> dict:
         """Recent AAVSO submission batches and their status.
 
@@ -107,7 +108,7 @@ def register(server, client: CloudClient) -> None:
 
     # ── Candidates and review queues ──────────────────────────────────────
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def admin_candidates() -> dict:
         """Discovery candidates awaiting review."""
         return client.get("/admin/candidates", admin=True)
@@ -118,23 +119,23 @@ def register(server, client: CloudClient) -> None:
         return client.patch(f"/admin/candidates/{int(candidate_id)}",
                             {"status": status}, admin=True)
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def admin_incidents(status: str = "active") -> dict:
         """Structured incidents across the fleet. status: active|open|resolved|all."""
         return client.get("/admin/incidents", {"status": status}, admin=True)
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def admin_science_suggestions() -> dict:
         """Member-submitted science program ideas awaiting triage."""
         return untrusted(client.get("/admin/science-program-suggestions", admin=True),
                          "member-authored suggestion text")
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def admin_sky_quality() -> dict:
         """Measured sky quality across the fleet."""
         return client.get("/admin/sky-quality", admin=True)
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def admin_patrol() -> dict:
         """Sky-patrol coverage status."""
         return client.get("/admin/patrol", admin=True)

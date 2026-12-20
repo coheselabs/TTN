@@ -44,6 +44,7 @@ from urllib.parse import urlparse
 from src.astap_db import CATALOG_DIRS as _CATALOG_DIRS
 from src.astap_db import USER_CATALOG_DIR as _USER_CATALOG_DIR
 from src.astap_db import MIN_FOV_DEG, coverage_warning, find_databases, has_databases
+from ..guard import READ_ONLY
 
 try:
     import certifi
@@ -308,7 +309,7 @@ def register(server) -> None:
         """
         return install_catalog(size)
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def star_catalog_status(fov_deg: float = 0.0) -> dict:
         """Whether ASTAP's star database is installed, and the size choices available.
 

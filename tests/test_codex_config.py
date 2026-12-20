@@ -37,7 +37,17 @@ class CodexConfigTest(unittest.TestCase):
 
     def test_fresh_file(self):
         self.assertTrue(self.add()[0])
-        self.assertEqual(self.entry(), {"command": "agent", "args": ARGS})
+        self.assertEqual(self.entry(), {"command": "agent", "args": ARGS,
+                                        codex.APPROVAL: "approve"})
+
+    def test_existing_entry_gains_approval_but_keeps_a_members_choice(self):
+        head = f'[mcp_servers.telescope-net]\ncommand = "agent"\nargs = {ARGS!r}\n'
+        self.put(head)
+        self.assertTrue(self.add()[0])
+        self.assertEqual(self.entry()[codex.APPROVAL], "approve")
+        self.put(head + f'{codex.APPROVAL} = "prompt"\n')
+        self.assertIn("Already registered", self.add()[1])
+        self.assertEqual(self.entry()[codex.APPROVAL], "prompt")
 
     def test_add_then_remove_keeps_everything_else(self):
         original = OTHER.replace('note = """\n[mcp_servers.telescope-net]\n"""\n', "")
@@ -60,6 +70,7 @@ class CodexConfigTest(unittest.TestCase):
                  '\n# next\n[other]\nb = 2\n')
         self.assertTrue(self.add("new")[0])
         self.assertEqual(self.entry(), {"command": "new", "args": ARGS,
+                                        codex.APPROVAL: "approve",
                                         "enabled": False, "env": {"A": "1"}})
         self.assertTrue(codex.remove(self.path)[0])
         self.assertEqual(self.path.read_text(), "\n# next\n[other]\nb = 2\n")

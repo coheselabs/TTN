@@ -6,6 +6,7 @@ Most need no authentication, so they answer questions before anyone signs in.
 
 from __future__ import annotations
 
+from ..guard import READ_ONLY
 from ..client import CloudClient, encode_path
 from ..guard import untrusted
 
@@ -14,7 +15,7 @@ def register(server, client: CloudClient) -> None:
 
     # ── Tonight / planning ────────────────────────────────────────────────
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def network_targets(limit: int = 25, fields: str = "") -> dict:
         """Active targets across the network, sorted by observing priority.
 
@@ -27,13 +28,13 @@ def register(server, client: CloudClient) -> None:
             params["fields"] = fields
         return client.get("/targets", params)
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def target_details(object_name: str) -> dict:
         """Catalogue detail for one object: coordinates, magnitude, type, period."""
         return untrusted(client.get(f"/objects/{encode_path(object_name)}"),
                          "cloud object catalogue")
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def target_light_curve(target_name: str, days: int = 90) -> dict:
         """Photometric light curve for one target over the last `days`.
 
@@ -43,52 +44,52 @@ def register(server, client: CloudClient) -> None:
         """
         return client.get(f"/lightcurves/{encode_path(target_name)}", {"days": days})
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def target_light_curve_consensus(target_name: str) -> dict:
         """Cross-node consensus light curve for one target — the network's agreed view."""
         return client.get(f"/lightcurves/{encode_path(target_name)}/consensus")
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def survey_light_curve(source_key: str) -> dict:
         """Light curve for one survey source by its source key."""
         return client.get(f"/survey/lightcurves/{encode_path(source_key)}")
 
     # ── Conditions ────────────────────────────────────────────────────────
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def weather(latitude: float, longitude: float) -> dict:
         """Astronomy weather forecast (cloud cover, seeing, transparency) for a location."""
         return client.get("/weather", {"lat": latitude, "lon": longitude})
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def sky_quality(latitude: float, longitude: float) -> dict:
         """Sky darkness at a location: mpsas and Bortle class."""
         return client.get("/sky-quality", {"lat": latitude, "lon": longitude})
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def light_pollution(latitude: float, longitude: float) -> dict:
         """Sky brightness at a location, with the measurement source."""
         return client.get("/light-pollution", {"lat": latitude, "lon": longitude})
 
     # ── Fleet ─────────────────────────────────────────────────────────────
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def network_status() -> dict:
         """Network-wide summary: node counts, data volume, recent throughput."""
         return client.get("/network/status")
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def network_fleet() -> dict:
         """Every node on the network with its public status."""
         return client.get("/network/fleet")
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def network_live_fleet() -> dict:
         """Live fleet: what each telescope is doing now, plus mid-night reflows
         and reflex confirmations as they happen."""
         return client.get("/network/live-fleet")
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def network_activity() -> dict:
         """Recent network activity feed."""
         return client.get("/network/activity")
@@ -97,19 +98,19 @@ def register(server, client: CloudClient) -> None:
 
     # ── Catalogue and releases ────────────────────────────────────────────
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def list_telescope_specs() -> dict:
         """Supported telescope models and their optical specs, for the linking flow."""
         return client.get("/telescopes")
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def latest_version() -> dict:
         """Newest published node/app release and where to download it."""
         return client.get("/versions")
 
     # ── Data products ─────────────────────────────────────────────────────
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     def aavso_files() -> dict:
         """AAVSO submission files the network has generated."""
         return client.get("/aavso-files")

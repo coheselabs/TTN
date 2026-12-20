@@ -517,7 +517,7 @@ class QueueApiTest(_Base):
         import inspect
         from telescope_mcp.tools import hardware
         src = inspect.getsource(hardware).replace("\r\n", "\n")
-        self.assertIn("@server.tool()\n    def node_photometry_queue()", src)
+        self.assertIn("@server.tool(annotations=READ_ONLY)\n    def node_photometry_queue()", src)
         self.assertIn("@server.tool()\n    def node_photometry_queue_clear(", src)
         self.assertIn('require_confirmation(confirm, "clear the whole photometry queue")', src)
 
