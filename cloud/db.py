@@ -354,6 +354,8 @@ _SCHEMA: list[str] = [
     "ALTER TABLE activation_codes ADD COLUMN IF NOT EXISTS longitude DOUBLE PRECISION",
     "ALTER TABLE activation_codes ADD COLUMN IF NOT EXISTS telescope_model TEXT DEFAULT ''",
     "ALTER TABLE activation_codes ADD COLUMN IF NOT EXISTS telescope_specs TEXT DEFAULT '{}'",
+    # Why a measurement was graded below "good". Diagnostic, not shown publicly.
+    "ALTER TABLE measurements ADD COLUMN IF NOT EXISTS quality_reasons TEXT DEFAULT '[]'",
     """
     CREATE TABLE IF NOT EXISTS site_config (
         id              INTEGER PRIMARY KEY CHECK (id = 1),

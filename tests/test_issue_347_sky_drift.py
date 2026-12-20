@@ -9,6 +9,7 @@ import os
 import tempfile
 import time
 import unittest
+import unittest.mock
 from datetime import datetime, timezone
 from unittest.mock import patch
 
@@ -55,6 +56,16 @@ class SkyDriftTest(unittest.TestCase):
         self.assertEqual(dash._state["telescope"]["sky_drift"], drift)
         self.assertIn("not tracking the sky", drift["message"])
         self.assertEqual(self.event.call_args.args[0], "sky_drift_while_tracking")
+
+    def test_report_carries_what_the_mount_said_at_each_frame(self):
+        tel = unittest.mock.Mock()
+        tel.pointing_readout.side_effect = [{"azimuth": 90.0}, {"azimuth": 92.5}]
+        with patch.object(dash, "_tel", tel):
+            self._check(0, 18.70)
+            self._check(10, 18.70 + 10 * 0.25 / 15)
+        detail = self.event.call_args.kwargs["detail"]
+        self.assertEqual(detail["mount_from"]["azimuth"], 90.0)
+        self.assertEqual(detail["mount_to"]["azimuth"], 92.5)
 
     def test_steady_solve_is_not_drift(self):
         """A large but constant pointing error stays quiet."""

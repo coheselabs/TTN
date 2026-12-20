@@ -2905,7 +2905,20 @@ def _solved_frame_sample(fits_path: str, rejection: dict) -> Optional[dict]:
             "solved_ra_hours": float(ra), "solved_dec_deg": float(dec),
             "mount_ra_hours": float(mount["ra"]),
             "mount_dec_deg": float(mount["dec"]),
-            "slew_gen": mount["slew_gen"]}
+            "slew_gen": mount["slew_gen"],
+            "readout": _mount_pointing_readout()}
+
+
+def _mount_pointing_readout() -> dict:
+    """Alt/az and clock as the mount reports them now, stamped with the node's
+    time. Unchanging alt/az across two frames means the motors are not moving."""
+    try:
+        if _tel is None:
+            return {}
+        return {**_tel.pointing_readout(),
+                "read_at": datetime.now(timezone.utc).isoformat()}
+    except Exception:  # noqa: BLE001 - diagnostics must never block photometry
+        return {}
 
 
 def _reset_sky_drift() -> None:
@@ -2957,6 +2970,8 @@ def _check_sky_drift(fits_path: str, rejection: dict) -> Optional[dict]:
             "frames": [ref["file"], sample["file"]],
             "solved_from": [ref["solved_ra_hours"], ref["solved_dec_deg"]],
             "solved_to": [sample["solved_ra_hours"], sample["solved_dec_deg"]],
+            "mount_from": ref["readout"],
+            "mount_to": sample["readout"],
             "checked_at": datetime.now(timezone.utc).isoformat(),
             "message": (
                 f"The sky is moving under the telescope: solved frames moved "
@@ -2976,7 +2991,7 @@ def _check_sky_drift(fits_path: str, rejection: dict) -> Optional[dict]:
                 "sky_drift_while_tracking", severity="warning",
                 detail={k: result[k] for k in
                         ("moved_deg", "over_s", "rate_deg_per_min",
-                         "solved_from", "solved_to")})
+                         "solved_from", "solved_to", "mount_from", "mount_to")})
         return result
     except Exception as exc:  # noqa: BLE001 - diagnostics must never block photometry
         logger.debug("Sky drift check failed for %s: %s", fits_path, exc)

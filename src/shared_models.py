@@ -396,6 +396,8 @@ class Measurement:
     snr: Optional[float] = None
     comparison_stars: int = 0
     quality_flag: str = "poor"       # good | acceptable | poor
+    # Which quality gates did not pass (photometry.evaluate_quality).
+    quality_reasons: list = field(default_factory=list)
     node_id: str = ""
     zero_point: Optional[float] = None
     zp_scatter: Optional[float] = None

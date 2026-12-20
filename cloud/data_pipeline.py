@@ -45,6 +45,13 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _why(reasons) -> str:
+    """" (snr=5.7 fail, ...)" for the log line, or "" when nothing was reported."""
+    parts = [f"{r.get('check')}={r.get('value')} {r.get('outcome')}"
+             for r in reasons or [] if isinstance(r, dict)]
+    return f" ({', '.join(parts)})" if parts else ""
+
+
 # ── Ingest ─────────────────────────────────────────────────────────────────────
 
 def ingest_measurement(node_id: str, payload: dict,
@@ -77,13 +84,15 @@ def ingest_measurement(node_id: str, payload: dict,
                    (node_id, target_name, bjd, hjd, magnitude, uncertainty, filter,
                     airmass, fwhm, snr, comparison_stars, quality_flag,
                     zero_point, zp_scatter, fits_file, sky_mag, conditions, received_at,
-                    item_id, bundle_id, response_fingerprint, instrumental_magnitude)
-               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                    item_id, bundle_id, response_fingerprint, instrumental_magnitude,
+                    quality_reasons)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
             (m.node_id, m.target_name, m.bjd, m.hjd, m.magnitude, m.uncertainty,
              m.filter, m.airmass, m.fwhm, m.snr, m.comparison_stars,
              m.quality_flag, m.zero_point, m.zp_scatter, m.fits_file,
              m.sky_mag, json.dumps(conditions or {}), _now(), m.item_id,
-             m.bundle_id, m.response_fingerprint, m.instrumental_magnitude),
+             m.bundle_id, m.response_fingerprint, m.instrumental_magnitude,
+             json.dumps(m.quality_reasons or [])),
             returning_id=True,
         )
     except Exception as exc:
@@ -106,8 +115,9 @@ def ingest_measurement(node_id: str, payload: dict,
         return {"ok": False, "error": "storage error",
                 **({"rejected": True} if refused else {"retry": True})}
 
-    logger.info("Measurement stored: %s %s mag=%.3f±%.3f quality=%s",
-                node_id, m.target_name, m.magnitude, m.uncertainty, m.quality_flag)
+    logger.info("Measurement stored: %s %s mag=%.3f±%.3f quality=%s%s",
+                node_id, m.target_name, m.magnitude, m.uncertainty, m.quality_flag,
+                _why(m.quality_reasons))
 
     patrol_alerts = (payload or {}).get("patrol_alerts") or []
     if patrol_alerts and row_id:
@@ -125,6 +135,7 @@ def ingest_measurement(node_id: str, payload: dict,
                 "uncertainty": m.uncertainty,
                 "comparison_stars": m.comparison_stars,
                 "snr": m.snr,
+                "quality_reasons": m.quality_reasons,
             },
         )
     cross_validate(m.target_name, m.bjd, m.filter)

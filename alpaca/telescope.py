@@ -182,6 +182,18 @@ class Telescope:
     def altitude(self) -> float:
         return float(self._c._get("altitude"))
 
+    def pointing_readout(self) -> dict:
+        """What the mount says about where it is and when, for diagnosing
+        issue #347. Read-only; an attribute the driver lacks is left out."""
+        out: dict = {}
+        for name in ("altitude", "azimuth", "siderealtime", "utcdate",
+                     "sitelatitude", "sitelongitude"):
+            try:
+                out[name] = self._c._get(name)
+            except Exception:  # noqa: BLE001 - record whatever can be read
+                pass
+        return out
+
     def arm_position(self) -> Optional[int]:
         """Where a Seestar's arm is: 1 closed, 3 open, None if unclear.
 

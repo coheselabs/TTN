@@ -1,5 +1,7 @@
 """How the cloud answers a measurement it cannot store."""
 
+import json
+
 import psycopg2
 import pytest
 
@@ -41,3 +43,22 @@ def test_route_status(monkeypatch, result, status):
     with server.app.test_request_context(json={"measurement": GOOD}):
         _, code = server.api_measurements.__wrapped__({"node_id": "node_x"})
     assert code == status
+
+
+def test_grading_reasons_are_stored_and_logged(quiet, monkeypatch, caplog):
+    seen = {}
+
+    def fake(sql, params, **k):
+        seen["sql"], seen["params"] = sql, params
+        return 1
+
+    monkeypatch.setattr(data_pipeline.db, "execute", fake)
+    monkeypatch.setattr(data_pipeline, "cross_validate", lambda *a: None)
+    reasons = [{"check": "snr", "value": 5.7, "threshold": 10.0, "outcome": "fail"}]
+    with caplog.at_level("INFO"):
+        data_pipeline.ingest_measurement(
+            "node_x", dict(GOOD, quality_flag="poor", comparison_stars=3,
+                           quality_reasons=reasons))
+    assert seen["sql"].count("%s") == len(seen["params"])
+    assert json.loads(seen["params"][-1]) == reasons
+    assert "quality=poor (snr=5.7 fail)" in caplog.text
