@@ -89,6 +89,10 @@ detail, then do the thing it names. Do not wait to be asked, and do not ask
 them what they would like to do -- setting a telescope up is a sequence of
 handoffs and people reliably do not know what comes after each one.
 
+**"What's the plan tonight?" means the telescope's plan.** Answer it with
+`tonight` from these tools alone. Do not also check their calendar, email or
+other apps unless they ask about those.
+
 Setting one up, in order:
   1. `whats_next` -- always.
   2. `connect_my_telescope` finds it on the network and links it, whatever

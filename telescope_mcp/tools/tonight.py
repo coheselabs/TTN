@@ -132,6 +132,9 @@ def register(server, client: CloudClient, agent: AgentClient | None = None) -> N
     def tonight(node_id: str = "", date: str = "") -> dict:
         """What each telescope is doing tonight, and whether anyone decided it.
 
+        This is the answer to "what's the plan tonight?". Do not also check the
+        person's calendar, email or other apps unless they ask about those.
+
         Without node_id, covers every telescope on the account. Shows the
         recommendation, the deadline after which it runs on its own, and the
         current weather verdict.
