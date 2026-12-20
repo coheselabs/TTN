@@ -168,6 +168,65 @@ class HardwareToolGatingTest(unittest.TestCase):
             self.agent.post.assert_called_once()
 
 
+class SafetyOverrideTest(unittest.TestCase):
+
+    def setUp(self):
+        self.agent = MagicMock(spec=AgentClient)
+        self.agent.post.return_value = {}
+        self.server = build_local(self.agent, with_cloud=False)
+
+    def _slew(self, env="sim", **extra):
+        with patch.dict("os.environ", {"TELESCOPE_MCP_ENV": env}, clear=True):
+            return call(self.server, "node_slew",
+                        {"ra_hours": 5.5, "dec_deg": 22.0, **extra})
+
+    def test_plain_slew_does_not_override(self):
+        self._slew()
+        self.assertNotIn("override_safety", self.agent.post.call_args.args[1])
+
+    def test_acceptance_overrides(self):
+        ok, text = self._slew(accept_damage_risk=True)
+        self.assertTrue(ok, text)
+        self.assertIs(self.agent.post.call_args.args[1]["override_safety"], True)
+
+    def test_acceptance_does_not_bypass_the_production_gate(self):
+        ok, _ = self._slew(env="production", accept_damage_risk=True)
+        self.assertFalse(ok)
+        self.agent.post.assert_not_called()
+
+
+class SafetyOverrideRouteTest(unittest.TestCase):
+
+    def _post(self, capturing=False, **extra):
+        from src import dashboard as dash
+        tel = MagicMock()
+        tel.is_slewing.return_value = False
+        with patch.object(dash, "_tel", tel), \
+                patch.object(dash, "_science_capture_active", return_value=capturing), \
+                patch.object(dash, "_stand_down_latched", return_value=False), \
+                patch.object(dash, "_slew_rejection", return_value="dawn"), \
+                patch.object(dash, "_sync_mount_site_time"), \
+                patch.object(dash, "_monitor_slew_residual"):
+            resp = dash.app.test_client().post(
+                "/api/slew", json={"ra": 5.5, "dec": 22.0, **extra})
+        return resp, tel
+
+    def test_refused_without_override(self):
+        resp, tel = self._post()
+        self.assertEqual(resp.status_code, 403)
+        tel.begin_slew.assert_not_called()
+
+    def test_override_passes_the_safety_gate(self):
+        resp, tel = self._post(override_safety=True)
+        self.assertEqual(resp.status_code, 200)
+        tel.begin_slew.assert_called_once_with(5.5, 22.0)
+
+    def test_override_keeps_the_capture_lock(self):
+        resp, tel = self._post(capturing=True, override_safety=True)
+        self.assertEqual(resp.status_code, 409)
+        tel.begin_slew.assert_not_called()
+
+
 class SecretRedactionTest(unittest.TestCase):
 
     def test_node_identity_never_returns_the_api_key(self):

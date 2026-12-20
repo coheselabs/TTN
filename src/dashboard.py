@@ -8448,6 +8448,13 @@ def _monitor_slew_residual(commanded_ra_h: float, commanded_dec_deg: float,
         )
 
 
+def _record_safety_override() -> None:
+    """Leave a trail: the owner accepted damage risk for this slew."""
+    logger.critical("SAFETY OVERRIDE: slew requested with owner-accepted damage risk")
+    _telemetry.event("safety_override_slew", severity="critical",
+                     detail={"accepted_risk": True})
+
+
 @app.route("/api/slew", methods=["POST"])
 def api_slew():
     if _tel is None:
@@ -8480,7 +8487,12 @@ def api_slew():
         if not (0.0 <= az < 360.0):
             return jsonify({"error": "Azimuth must be in range [0, 360)"}), 400
 
-        force = bool(data.get("force", False))
+        # override_safety skips only the safety-state and horizon gates, never
+        # the capture and stand-down locks above that ``force`` also skips.
+        override = data.get("override_safety") is True
+        if override:
+            _record_safety_override()
+        force = bool(data.get("force", False)) or override
 
         # Safety gate — refuse to move while the system is unsafe
         if _safety_mgr is not None and not _safety_mgr.is_safe():
@@ -8557,7 +8569,12 @@ def api_slew():
         if not (-90.0 <= dec <= 90.0):
             return jsonify({"error": "Dec must be in range [-90, 90]"}), 400
 
-        force = bool(data.get("force", False))
+        # override_safety skips only the safety-state and horizon gates, never
+        # the capture and stand-down locks above that ``force`` also skips.
+        override = data.get("override_safety") is True
+        if override:
+            _record_safety_override()
+        force = bool(data.get("force", False)) or override
 
         # Safety + horizon-mask gate (shared with the scheduler)
         rejection = _slew_rejection(ra, dec)
