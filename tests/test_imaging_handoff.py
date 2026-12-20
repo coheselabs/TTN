@@ -15,6 +15,8 @@ that it degrades rather than abandoning the night.
 Run with:  python3 -m pytest tests/test_imaging_handoff.py
 """
 
+import threading
+import time
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -325,6 +327,103 @@ class HandoffConditionTest(unittest.TestCase):
         """The override has to stop the whole night, not just the research."""
         self._intent(hours=2, imaging=True, observing=False)
         self.assertFalse(dash._tonight_allows_observing())
+
+
+class RequestedImagingWindowTest(unittest.TestCase):
+    """A chosen target takes the telescope when wanted; research waits."""
+
+    ARGS = {"target_name": "M31", "ra": 0.7, "dec": 41.3}
+
+    def setUp(self):
+        self.client = dash.app.test_client()
+        self.addCleanup(self._reset)
+        self._reset()
+        for name, value in (("_tel", _safe_tel_mock()), ("_cam", MagicMock()),
+                            ("_safety_mgr", None)):
+            p = patch.object(dash, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _reset(self):
+        dash._end_imaging_window(resume_research=False)
+        deadline = time.monotonic() + 10
+        while dash._imaging_window is not None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        dash._imaging_window = None     # windows set by hand have no thread
+        dash._clear_stand_down_latch()
+        dash._clear_sched_abort_latch()
+        with dash._sched_lock:
+            dash._sched_state.update({"running": False, "cancelled": False})
+        with dash._stack_lock:
+            dash._stack_state.update({"running": False, "cancelled": False})
+        with dash._imaging_lock:
+            dash._imaging_state.update({"running": False, "error": None})
+
+    def _window(self, **extra):
+        window = {"target": {"id": "M31", "ra": 0.7, "dec": 41.3},
+                  "start_at": 0.0, "duration_s": 0.0, "exposure_s": None,
+                  "stop": threading.Event(), "resume": True, "active": False}
+        window.update(extra)
+        dash._imaging_window = window
+        return window
+
+    def test_it_pauses_research_images_and_resumes(self):
+        with dash._sched_lock:
+            dash._sched_state["running"] = True
+
+        def runner():
+            while not dash._sched_cancelled():
+                time.sleep(0.01)
+            with dash._sched_lock:
+                dash._sched_state["running"] = False
+        threading.Thread(target=runner, daemon=True).start()
+
+        with patch.object(dash, "_slew_rejection", return_value=None), \
+             patch.object(dash, "_run_imaging_block") as block, \
+             patch.object(dash, "_resume_research") as resume:
+            dash._run_imaging_window(self._window())
+        block.assert_called_once()
+        resume.assert_called_once_with(True)
+        self.assertFalse(dash._sched_cancelled())
+        self.assertFalse(dash.imaging_status()["running"])
+
+    def test_the_window_ends_when_the_target_drops_out_of_reach(self):
+        reachable = iter([None, None])
+        with patch.object(dash, "_slew_rejection",
+                          side_effect=lambda *a: next(reachable, "below horizon")), \
+             patch.object(dash, "_run_centering_bg"), \
+             patch.object(dash, "_run_stacking_bg"), \
+             patch.object(dash.time, "sleep"):
+            dash._run_imaging_block({"id": "M31", "ra": 0.7, "dec": 41.3},
+                                    stop=threading.Event())
+        self.assertFalse(dash.imaging_status()["running"])
+
+    def test_abort_does_not_resume_research(self):
+        window = self._window(active=True)
+        self.client.delete("/api/schedule/abort")
+        self.assertTrue(window["stop"].is_set())
+        self.assertFalse(window["resume"])
+
+    def test_a_later_start_leaves_research_alone_and_can_be_cancelled(self):
+        response = self.client.post("/api/imaging/run",
+                                    json={**self.ARGS, "start_in_minutes": 120})
+        self.assertEqual(response.status_code, 200, response.get_json())
+        self.assertEqual(dash.imaging_status()["pending"]["target"], "M31")
+        self.assertFalse(dash._imaging_window_active())
+        self.assertIsNone(dash._directed_work_holder())
+        again = self.client.post("/api/imaging/run", json=self.ARGS)
+        self.assertEqual(again.status_code, 409)
+        self.client.delete("/api/stack/start")
+        deadline = time.monotonic() + 10
+        while dash._imaging_window is not None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertNotIn("pending", dash.imaging_status())
+
+    def test_a_cloud_resync_waits_while_imaging(self):
+        self._window(active=True)
+        payload, status = dash._resync_schedule_from_cloud()
+        self.assertEqual(status, 200)
+        self.assertIn("deferred", payload)
 
 
 class ImageHistoryEndpointTest(unittest.TestCase):

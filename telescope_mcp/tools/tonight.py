@@ -7,7 +7,8 @@ contributing, and opting out is a sentence rather than a form.
 
 Tool results carry a `nudge`: a short, honest line about what the research
 programme gets out of tonight. It is a nudge and not a gate. A member who
-wants to image is not argued with, and declining is always one call away.
+wants to image is not argued with: research fits around them, and declining is
+always one call away.
 """
 
 from __future__ import annotations
@@ -35,9 +36,9 @@ def _nudge(verdict: dict, when: str = "tonight") -> str:
         return (f"Sitting {when} out. If you change your mind before dusk it "
                 f"can still run — the research block is what feeds AAVSO.")
     if verdict.get("observing") and hours:
-        return (f"{float(hours):.0f} hours of photometry {when} goes into the "
-                f"network's light curves alongside everyone else's. Imaging "
-                f"after the research block costs the science nothing.")
+        return (f"Photometry {when} goes into the network's light curves "
+                f"alongside everyone else's. Want to image something? Say what "
+                f"and when — research works around it.")
     return ("No answer needed — the research programme runs by default at dusk. "
             "Say so if you would rather it did not.")
 
@@ -172,8 +173,11 @@ def register(server, client: CloudClient, agent: AgentClient | None = None) -> N
         Do not pick another node on the same account (a stale registration
         will silently take the night). Remote MCP still needs an explicit id.
 
-        `research_hours` sets how long the research block lasts before imaging
-        takes over. Accepting is not required — the recommendation runs anyway
+        Research runs all night unless told otherwise. To image a target the
+        person names, use `run_imaging_program`, not these arguments. Only if
+        they ask the telescope to pick a picture itself, pass
+        `imaging_after=True`; `research_hours` then sets how long research runs
+        first. Accepting is not required — the recommendation runs anyway
         if nobody answers by the deadline — but it takes effect immediately
         rather than at dusk.
 

@@ -114,18 +114,19 @@ def _proposal_text(hours: float, imaging_after: bool) -> dict:
     forever, even though the structured fields it's describing have changed.
     """
     summary = (
-        f"{hours:.0f} hours of network research photometry"
-        + (", then imaging on a target of your choosing for the rest of the night."
-           if imaging_after else ".")
+        f"{hours:.0f} hours of network research photometry, then a picture the "
+        "telescope picks for the rest of the night."
+        if imaging_after else
+        "Network research photometry through the night. If you want to image "
+        "something, say what and when — research fits around it."
     )
     return {
         "summary": summary,
         "why": (
             "Research runs are what the network exists for — your telescope's "
-            "measurements go to AAVSO alongside everyone else's. Imaging after "
-            "the research block costs the science nothing." if imaging_after else
-            "Research runs are what the network exists for — your telescope's "
-            "measurements go to AAVSO alongside everyone else's."
+            "measurements go to AAVSO alongside everyone else's. They can be "
+            "taken at any time of night, so your own imaging comes first when "
+            "your object is up."
         ),
     }
 
@@ -133,16 +134,16 @@ def _proposal_text(hours: float, imaging_after: bool) -> dict:
 def build_proposal(node: dict) -> dict:
     """The recommendation for one node tonight.
 
-    Research-weighted by default. Imaging is offered as a tail on the end of
-    the night rather than as an alternative to research, so the default answer
-    to "what am I doing tonight" is always science first.
+    Research all night by default, so the telescope is never idle for want of a
+    target. A member's own imaging is requested on the node, at whatever time
+    suits the object, and research works around it.
     """
     hours = DEFAULT_RESEARCH_HOURS
     return {
         "mode": "research",
         "research_hours": hours,
-        "imaging_after": True,
-        **_proposal_text(hours, True),
+        "imaging_after": False,
+        **_proposal_text(hours, False),
     }
 
 
@@ -288,7 +289,7 @@ def respond(node: dict, decision: str, research_hours: float | None = None,
     if research_hours is not None or imaging_after is not None:
         proposal.update(_proposal_text(
             proposal.get("research_hours", DEFAULT_RESEARCH_HOURS),
-            proposal.get("imaging_after", True)))
+            proposal.get("imaging_after", False)))
 
     db.execute(
         """UPDATE night_intents

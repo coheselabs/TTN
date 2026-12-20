@@ -383,12 +383,14 @@ class ImagingProgramTest(unittest.TestCase):
         self.server = build_server(self.agent, self.client)
         self.args = {"target_name": "M51", "ra_hours": 13.5, "dec_deg": 47.2}
 
-    def test_it_slews_centres_and_stacks(self):
+    def test_it_asks_the_node_for_an_imaging_window(self):
         with patch.dict("os.environ", {"TELESCOPE_MCP_ENV": "sim"}, clear=True):
-            ok, text, _ = call(self.server, "run_imaging_program", self.args)
+            ok, text, _ = call(self.server, "run_imaging_program",
+                               {**self.args, "duration_minutes": 45})
         self.assertTrue(ok, text)
-        paths = [c[0][0] for c in self.agent.post.call_args_list]
-        self.assertEqual(paths, ["/api/slew", "/api/center/run", "/api/stack/start"])
+        path, body = self.agent.post.call_args[0]
+        self.assertEqual(path, "/api/imaging/run")
+        self.assertEqual(body["duration_minutes"], 45.0)
         self.assertIn("M51", text)
 
     def test_it_refuses_to_move_a_production_telescope(self):
@@ -403,19 +405,6 @@ class ImagingProgramTest(unittest.TestCase):
             ok, text, _ = call(self.server, "run_imaging_program", self.args)
         self.assertIn("horizon mask", text)
         self.assertRegex(text.lower(), r'"started":\s*false')
-
-    def test_a_failed_centring_does_not_abandon_the_imaging(self):
-        """An uncentred frame is still a frame."""
-        def post(path, body=None, timeout=15.0):
-            if path == "/api/center/run":
-                raise ApiError(500, "plate solve failed")
-            return {}
-        self.agent.post.side_effect = post
-        with patch.dict("os.environ", {"TELESCOPE_MCP_ENV": "sim"}, clear=True):
-            ok, text, _ = call(self.server, "run_imaging_program", self.args)
-        self.assertTrue(ok, text)
-        self.assertIn("plate solve failed", text)
-        self.assertRegex(text.lower(), r'"started":\s*true')
 
     def test_targets_are_ranked_by_the_node_not_filtered_here(self):
         """Selection moved server-side so the browse list and the automatic

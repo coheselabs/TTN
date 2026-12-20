@@ -3558,6 +3558,8 @@ def _directed_work_holder() -> Optional[str]:
         holder = None
     if holder:
         return f"control lock held by {holder}"
+    if _imaging_window_active():
+        return "requested imaging"
     with _sched_lock:
         sched_running = bool(_sched_state.get("running"))
     # While a schedule runs, the camera's exposure is the schedule's own; the
@@ -3641,6 +3643,15 @@ def _on_cloud_plan(items: list, contingencies: Optional[dict] = None) -> None:
         return
     cfg = _load_config()
     manual_start = bool(getattr(_manual_plan_start, "active", False))
+    if _imaging_window_active():
+        logger.info("Cloud plan received (%d items) — waiting for the requested "
+                    "imaging to finish", len(valid))
+        if _cloud is not None:
+            try:
+                _cloud.rearm_plan_delivery()
+            except Exception:
+                _cloud._last_plan_id = None
+        return
     if manual_start:
         _clear_sched_abort_latch("schedule started by an operator")
     elif _sched_abort_latched():
@@ -5892,8 +5903,14 @@ def _pick_imaging_target() -> Optional[dict]:
     return None
 
 
-def _run_imaging_block(target: Optional[dict] = None) -> None:
+def _run_imaging_block(target: Optional[dict] = None,
+                       stop: Optional[threading.Event] = None,
+                       until: Optional[float] = None,
+                       exposure: Optional[float] = None) -> None:
     """Point at something and build a stacked image until the night ends.
+
+    With *stop* this is a window someone asked for: it also ends when *stop*
+    is set, at *until* (epoch seconds), or when the target drops out of reach.
 
     Runs when a bounded research block finishes and the member asked for
     imaging afterwards. Nobody is awake for this, so it is deliberately
@@ -6046,7 +6063,7 @@ def _run_imaging_block(target: Optional[dict] = None) -> None:
             return
 
     try:
-        exposure_s = _num(stacking, "exposure_s", 10.0, float)
+        exposure_s = exposure or _num(stacking, "exposure_s", 10.0, float)
         # Enough frames to run until dawn; the loop below is what actually
         # ends the block, on safety or a stand-down.
         n_frames = max(1, int((10 * 3600) / max(1.0, exposure_s)))
@@ -6054,7 +6071,7 @@ def _run_imaging_block(target: Optional[dict] = None) -> None:
             target=_run_stacking_bg,
             args=(n_frames, exposure_s,
                   max(1, _num(stacking, "preview_every", 1, int))),
-            kwargs={"is_science_capture": True},
+            kwargs={"is_science_capture": True, "target_name": name},
             daemon=True, name="imaging-stack",
         ).start()
     except Exception as exc:
@@ -6068,7 +6085,16 @@ def _run_imaging_block(target: Optional[dict] = None) -> None:
     # Hold until safety, a stand-down, or dawn ends it. Checked on the same
     # cadence the scheduler uses so a stand-down stops imaging as fast as it
     # stops a research run.
-    while not _sched_cancelled() and _tonight_allows_observing():
+    def _hold() -> bool:
+        if stop is None:
+            return not _sched_cancelled() and _tonight_allows_observing()
+        # A night still awaiting a decision does not stop directed work
+        # (issue #258), so only the stand-down latch does here.
+        return (not stop.is_set() and not _stand_down_latched()
+                and (until is None or time.time() < until)
+                and _slew_rejection(ra, dec) is None)
+
+    while _hold():
         if _safety_mgr is not None and not _safety_mgr.is_safe():
             logger.info("Imaging: stopping — %s",
                         _safety_mgr.status().get("reason") or "unsafe")
@@ -6105,9 +6131,174 @@ _imaging_state: dict = {"running": False, "target": "", "started_at": None,
                         "error": None}
 
 
+# ── Requested imaging window ─────────────────────────────────────────────────
+# Research can be done at any point in a night, a particular object often
+# cannot. So a requested picture takes the telescope when it is wanted and
+# research resumes afterwards.
+_imaging_window: Optional[dict] = None
+
+
+def _imaging_window_active() -> bool:
+    """True while a requested picture has the telescope (not merely pending)."""
+    with _imaging_lock:
+        return bool(_imaging_window and _imaging_window["active"])
+
+
+def _end_imaging_window(resume_research: bool) -> bool:
+    with _imaging_lock:
+        if _imaging_window is None:
+            return False
+        if not resume_research:
+            _imaging_window["resume"] = False
+        _imaging_window["stop"].set()
+    return True
+
+
+def _device_work_running() -> bool:
+    for lock, state in ((_stack_lock, _stack_state), (_center_lock, _center_state),
+                        (_focus_lock, _focus_state)):
+        with lock:
+            if state.get("running"):
+                return True
+    return False
+
+
+def _run_imaging_window(window: dict) -> None:
+    global _imaging_window
+    stop = window["stop"]
+    interrupted = False
+    try:
+        while time.time() < window["start_at"] and not stop.is_set():
+            stop.wait(5)
+        if stop.is_set() or _stand_down_latched():
+            return
+        with _imaging_lock:
+            window["active"] = True
+        with _sched_lock:
+            interrupted = bool(_sched_state.get("running"))
+            if interrupted:
+                _sched_state["cancelled"] = True
+        if interrupted:
+            logger.info("Imaging: pausing research for %s", window["target"]["id"])
+            try:
+                if _cam is not None:
+                    _cam.abort_exposure()
+            except Exception as exc:
+                logger.debug("Imaging: abort on pause failed: %s", exc)
+        # Let the research runner, or the person's own stack, let go first.
+        while not stop.is_set():
+            with _sched_lock:
+                busy = bool(_sched_state.get("running"))
+            if not busy and not _device_work_running():
+                break
+            stop.wait(1)
+        with _sched_lock:
+            _sched_state["cancelled"] = False
+        if stop.is_set():
+            return
+        with _imaging_lock:
+            _imaging_state.update({"running": True, "target": window["target"]["id"],
+                                   "started_at": time.time(), "error": None})
+        # Asked for in daylight: wait for the sky.
+        deadline = time.monotonic() + 16 * 3600
+        while (_safety_mgr is not None and not _safety_mgr.is_safe()
+               and not stop.is_set() and not _stand_down_latched()
+               and time.monotonic() < deadline):
+            stop.wait(10)
+        if stop.is_set() or _stand_down_latched():
+            return
+        until = (time.time() + window["duration_s"]) if window["duration_s"] else None
+        reason = _slew_rejection(window["target"]["ra"], window["target"]["dec"])
+        if reason:
+            logger.warning("Imaging: %s not reachable (%s)",
+                           window["target"]["id"], reason)
+            with _imaging_lock:
+                _imaging_state["error"] = str(reason)[:300]
+            return
+        _run_imaging_block(window["target"], stop=stop, until=until,
+                           exposure=window["exposure_s"])
+    except Exception as exc:
+        logger.warning("Imaging window failed: %s", exc)
+        with _imaging_lock:
+            _imaging_state["error"] = str(exc)[:300]
+    finally:
+        with _imaging_lock:
+            was_active = window["active"]
+            resume = window["resume"]
+            if was_active:
+                _imaging_state["running"] = False
+            _imaging_window = None
+        if was_active and resume:
+            _resume_research(interrupted)
+
+
+def _resume_research(interrupted: bool) -> None:
+    """Hand the rest of the night back to research after a requested picture."""
+    if (_cloud is None or not _tonight_allows_observing()
+            or _sched_abort_latched() or not _is_dark_now()):
+        return
+    if not interrupted and not _load_config().get("cloud", {}).get("auto_run_plans", True):
+        return
+    payload, status = _resync_schedule_from_cloud()
+    if status != 200:
+        logger.info("Imaging: research not resumed — %s", payload.get("error"))
+
+
 def imaging_status() -> dict:
     with _imaging_lock:
-        return dict(_imaging_state)
+        status = dict(_imaging_state)
+        if _imaging_window and not _imaging_window["active"]:
+            status["pending"] = {"target": _imaging_window["target"]["id"],
+                                 "starts_at": _imaging_window["start_at"]}
+        return status
+
+
+@app.route("/api/imaging/run", methods=["POST"])
+def api_imaging_run():
+    global _imaging_window
+    if _tel is None or _cam is None:
+        return jsonify({"error": "Telescope or camera not connected"}), 400
+    if _stand_down_latched():
+        return jsonify({"error": f"Stood down — {_stand_down_latch_detail()}",
+                        "stood_down": True}), 409
+    data = request.get_json(force=True, silent=True) or {}
+    try:
+        ra = float(data["ra"])
+        dec = float(data["dec"])
+        duration_min = float(data.get("duration_minutes") or 0.0)
+        delay_min = float(data.get("start_in_minutes") or 0.0)
+        exposure_s = float(data.get("exposure_s") or 0.0)
+    except (KeyError, TypeError, ValueError):
+        return jsonify({"error": "ra, dec and the times must be numbers"}), 400
+    if not (0.0 <= ra < 24.0 and -90.0 <= dec <= 90.0
+            and 0.0 <= duration_min <= 960 and 0.0 <= delay_min <= 960
+            and 0.0 <= exposure_s <= 600):
+        return jsonify({"error": "ra, dec or times out of range"}), 400
+    # In the dark, say now if the object cannot be reached, before research is
+    # paused for it. In daylight and for later starts it is checked on the night.
+    if not delay_min and _is_dark_now():
+        reason = _slew_rejection(ra, dec)
+        if reason:
+            return jsonify({"error": reason}), 409
+    if not delay_min and _device_work_running():
+        return jsonify({"error": "A stack, centering or autofocus is running — "
+                                 "stop it first"}), 409
+    window = {
+        "target": {"id": str(data.get("target_name") or "target"), "ra": ra, "dec": dec},
+        "start_at": time.time() + delay_min * 60.0,
+        "duration_s": duration_min * 60.0,
+        "exposure_s": exposure_s or None,
+        "stop": threading.Event(), "resume": True, "active": False,
+    }
+    with _imaging_lock:
+        if _imaging_window is not None or _imaging_state.get("running"):
+            return jsonify({"error": "An imaging window is already set — stop it "
+                                     "first (stop_stacking)"}), 409
+        _imaging_window = window
+    threading.Thread(target=_run_imaging_window, args=(window,),
+                     daemon=True, name="imaging-window").start()
+    return jsonify({"ok": True, "starts_in_minutes": delay_min,
+                    "duration_minutes": duration_min or None})
 
 
 def _research_window_expired() -> bool:
@@ -10640,6 +10831,12 @@ def api_stack_start():
 
 @app.route("/api/stack/start", methods=["DELETE"])
 def api_stack_stop():
+    # Also cancels a pending window, unless this is stopping a stack of the
+    # person's own that is running ahead of it.
+    with _stack_lock:
+        own_stack = bool(_stack_state["running"])
+    if _imaging_window_active() or not own_stack:
+        _end_imaging_window(resume_research=True)
     with _stack_lock:
         if not _stack_state["running"]:
             return jsonify({"ok": True, "message": "No live stacking running"})
@@ -11861,7 +12058,7 @@ def _run_schedule_bg(items: list, source: str = "manual",
                             _tonight_intent().get("reason", ""))
                 break
             # A bounded research block hands the rest of the night to imaging.
-            if _research_window_expired():
+            if _research_window_expired() and _pick_imaging_target() is not None:
                 logger.info("Schedule: research block complete after %.1f h — "
                             "remaining items released for imaging",
                             float((_tonight_intent().get("proposal") or {})
@@ -11981,6 +12178,9 @@ def _resync_schedule_from_cloud() -> tuple[dict, int]:
     with _sched_lock:
         if _sched_state["running"]:
             return {"ok": False, "error": "Schedule already running"}, 409
+    if _imaging_window_active():
+        return {"ok": True, "deferred": "Imaging is in progress; research "
+                                        "resumes by itself afterwards."}, 200
     if _cloud is None:
         return {"ok": False, "error": "Cloud communicator not connected"}, 503
     blocked = _aavso_research_block_reason("cloud")
@@ -12160,6 +12360,8 @@ def api_schedule_run():
         return jsonify({"ok": False, "error": blocked, "aavso_ready": False}), 409
     data  = request.get_json(force=True, silent=True) or {}
     items = data.get("items", []) if isinstance(data, dict) else []
+    if items and _imaging_window_active():
+        return jsonify({"error": "Imaging is in progress — stop it first"}), 409
     if not items:
         # MCP node_schedule_run posts no body. After a cancel the cloud still
         # has the plan — refill from cloud instead of "No items provided".
@@ -12301,6 +12503,7 @@ def api_schedule_abort():
     # The hold goes on before the cancel, so an unattended runner admitted in
     # between either sees the hold or is cancelled here.
     _set_sched_abort_latch("schedule aborted")
+    _end_imaging_window(resume_research=False)
     with _sched_lock:
         was_running = bool(_sched_state["running"])
         if was_running:

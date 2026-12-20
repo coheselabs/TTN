@@ -159,8 +159,8 @@ class ProposalTest(_Base):
         proposal = nightly.build_proposal(NODE)
         self.assertEqual(proposal["mode"], "research")
         self.assertGreater(proposal["research_hours"], 0)
-        self.assertTrue(proposal["imaging_after"],
-                        "imaging should be offered after research, not instead")
+        self.assertFalse(proposal["imaging_after"],
+                         "with no target chosen, research fills the night")
 
     def test_looking_twice_does_not_create_two_nights(self):
         nightly.get_or_create(NODE)

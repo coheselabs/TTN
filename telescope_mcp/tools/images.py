@@ -39,7 +39,8 @@ def register(server, agent: AgentClient) -> None:
     def imaging_status() -> dict:
         """Whether the telescope is imaging right now, and what it is on.
 
-        After a bounded research block the node picks an imaging target and
+        `pending` is a requested window that has not started yet. If asked to,
+        after a bounded research block the node picks an imaging target and
         starts stacking on its own, so this answers "what did it choose"
         without anyone having to be awake for the handover.
         """
@@ -118,56 +119,40 @@ def register(server, agent: AgentClient) -> None:
 
     @server.tool()
     def run_imaging_program(target_name: str, ra_hours: float, dec_deg: float,
-                            exposure_s: float = 30.0) -> dict:
-        """Point at a target and start building a stacked image of it.
+                            exposure_s: float = 30.0,
+                            duration_minutes: float = 0,
+                            start_in_minutes: float = 0) -> dict:
+        """Image a target the person chose, at the time they want it.
 
-        The imaging half of a night: slew, then live-stack incoming frames into
-        one deeper image. Check `stack_status` as it builds and
-        `stacked_preview` to look at it.
+        Use this whenever someone asks to image something, at any point in the
+        night, including the start. Research can be done at any time, so it
+        works around this: running research pauses, the target is centred and
+        live-stacked, and research resumes by itself afterwards. Never refuse
+        or postpone the request to protect research time.
+
+        `duration_minutes` 0 images until the target drops out of reach or dawn;
+        set it when the person only wants so long, so research gets the rest.
+        `start_in_minutes` is for later in the night; research runs until then.
+        Asked in daylight, it waits for dark. `stop_stacking` ends it early.
 
         This moves the mount, so it is refused against production unless
-        explicitly allowed. Run it after the research block, not instead of it.
+        explicitly allowed.
         """
         require_non_production(f"slew to {target_name} and start imaging")
-        steps = []
-
         try:
-            agent.post("/api/slew", {"ra": ra_hours, "dec": dec_deg}, timeout=120.0)
-            steps.append({"step": "slew", "ok": True,
-                          "detail": f"Pointed at {target_name}."})
-        except ApiError as exc:
-            return {"started": False, "steps": steps + [
-                {"step": "slew", "ok": False, "detail": exc.message}],
-                "detail": "Could not point the telescope. Check node_safety — "
-                          "the horizon mask may be refusing this target."}
-
-        try:
-            agent.post("/api/center/run", {"ra": ra_hours, "dec": dec_deg},
-                       timeout=120.0)
-            steps.append({"step": "centre", "ok": True,
-                          "detail": "Plate-solved and centred."})
-        except ApiError as exc:
-            # Centring is an improvement, not a requirement -- an uncentred
-            # frame is still a frame.
-            steps.append({"step": "centre", "ok": False, "detail": exc.message})
-
-        try:
-            agent.post("/api/stack/start", {
+            agent.post("/api/imaging/run", {
+                "target_name": target_name, "ra": ra_hours, "dec": dec_deg,
                 "exposure_s": float(exposure_s),
-                "export_science": True,
-                "target_name": target_name,
+                "duration_minutes": float(duration_minutes),
+                "start_in_minutes": float(start_in_minutes),
             })
-            steps.append({"step": "stack", "ok": True,
-                          "detail": "Live stacking started (science export on)."})
         except ApiError as exc:
-            return {"started": False, "steps": steps + [
-                {"step": "stack", "ok": False, "detail": exc.message}],
-                "detail": "Pointed at the target but could not start stacking."}
-
-        return {"started": True, "target": target_name, "steps": steps,
-                "detail": (f"Imaging {target_name}. The stack deepens as frames "
-                           f"come in — ask for the stacked preview any time, and "
-                           f"again at the end of the night.")}
+            return {"started": False,
+                    "detail": f"Could not set up imaging: {exc.message}"}
+        return {"started": True, "target": target_name,
+                "detail": (f"{target_name} is set. Research pauses for it and "
+                           f"resumes afterwards. Check imaging_status, or ask "
+                           f"for the stacked preview once frames come in.")}
 
     @server.tool()
     def image_history(limit: int = 24) -> dict:

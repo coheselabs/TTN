@@ -204,9 +204,11 @@ its last known intent, and a node that has never heard from the cloud behaves as
 it always has. Going dark on a network blip would cost a clear night, and the
 SafetyManager still decides whether it is actually safe to open.
 
-A bounded research block (`tonight_accept(research_hours=2, imaging_after=True)`)
-ends when its hours are up and hands the rest of the night to
-`run_imaging_program`. Zero hours is treated as *unbounded*, not as instantly
+Research runs all night by default. A target someone names is imaged with
+`run_imaging_program` at whatever time it is wanted: research pauses for it and
+resumes afterwards. Only on request (`tonight_accept(research_hours=2,
+imaging_after=True)`) does the node pick a picture itself once the research
+hours are up. Zero hours is treated as *unbounded*, not as instantly
 over — otherwise a malformed proposal would silently skip all the science.
 
 ## Doing whole jobs
@@ -223,7 +225,7 @@ compose them into things someone would actually say:
 - `tonight_results()` — what the night produced.
 - `last_image()` / `stacked_preview()` — actual images, rendered inline.
 - `imaging_targets()` / `run_imaging_program()` — slew, centre and
-  live-stack a target for the imaging half of the night.
+  live-stack a chosen target, at any point in the night.
 - `sky_tour(action="preview" | "start" | "next" | "stop")` — a narrated,
   four-stop showcase of deep-sky objects. It advances one physical slew at a
   time, so someone can look and talk about each stop before continuing.

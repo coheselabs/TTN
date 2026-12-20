@@ -115,7 +115,6 @@ class ScienceExportDefaultTest(unittest.TestCase):
         self.assertIn("export_science", src)
         self.assertIn("/api/stack/export", src)
         self.assertIn("export_science: bool = True", src)
-        self.assertIn('"export_science": True', src)
         self.assertIn("def export_stack", src)
 
 
