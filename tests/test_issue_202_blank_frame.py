@@ -7,7 +7,7 @@ import pytest
 from astropy.io import fits
 
 from alpaca.platesolve import BlankFrameError, center_on_target_device
-from src.blank_frame import inspect_frame
+from src.blank_frame import inspect_frame, inspect_saturation
 from src.photometry import run_pipeline_ex
 
 HOT = [(30, 40), (100, 200), (150, 60), (200, 220), (220, 31), (77, 91), (180, 150)]
@@ -140,6 +140,13 @@ def test_saturated_frame_is_not_called_blank(path, tmp_path, monkeypatch):
         monkeypatch.setitem(dashboard._state["camera"], "blank_frame", None)
         dashboard._capture_image(str(tmp_path / "s.fits"), exp_dur=10)
         assert dashboard._state["camera"]["blank_frame"] is None
+        status = dashboard.app.test_client().get("/api/status").get_json()
+        flag = status["camera"]["saturated_frame"]
+        assert flag["reason_code"] == "sensor_saturated"
+        assert flag["fits_file"] == "s.fits"
+        monkeypatch.setattr(Camera, "image_array", lambda self: _starry())
+        dashboard._capture_image(str(tmp_path / "ok.fits"), exp_dur=10)
+        assert dashboard._state["camera"]["saturated_frame"] is None
         return
 
     solved = []
@@ -149,3 +156,25 @@ def test_saturated_frame_is_not_called_blank(path, tmp_path, monkeypatch):
     center_on_target_device(scope, Camera(), 35.5, 56.6, exposure_s=3,
                             settle_s=0, solver_path=sys.executable)
     assert solved
+
+
+def test_saturation_check_needs_most_of_the_frame_at_full_scale():
+    frame = np.full((256, 256), 3000.0)
+    frame[:64] = 65504.0  # a quarter: bright patch, not washed out
+    assert inspect_saturation(frame, 65535) is None
+    frame[:192] = 65504.0
+    assert inspect_saturation(frame, 65535)["saturated_fraction"] == 0.75
+    assert inspect_saturation(frame, None) is None
+
+
+def test_washed_out_frame_is_rejected_by_photometry(tmp_path):
+    from astropy.io import fits
+
+    from src.photometry import run_pipeline_ex
+
+    header = fits.Header({"EXPTIME": 30.0, "SATURATE": 65535, "OBJECT": "X"})
+    path = tmp_path / "w.fits"
+    fits.writeto(path, np.full((256, 256), 65504.0, dtype=np.float32), header)
+    result, rejection = run_pipeline_ex(str(path), {"photometry": {}})
+    assert result is None
+    assert rejection["reason_code"] == "sensor_saturated"

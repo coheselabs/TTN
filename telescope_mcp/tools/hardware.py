@@ -539,7 +539,8 @@ def register(server, agent: AgentClient) -> None:
         reconnecting_camera); call ``node_exposure_result(request_id)`` to
         collect the result. Either way check ``node_status`` →
         ``camera.blank_frame``: if set, no light is reaching the sensor (cap,
-        arm, dew, filter, cloud), so stop and tell the owner.
+        arm, dew, filter, cloud), so stop and tell the owner. Likewise
+        ``camera.saturated_frame``: the frame is washed out and unusable.
         """
         require_non_production("expose the camera")
         body: dict = {"seconds": seconds, "count": int(count)}

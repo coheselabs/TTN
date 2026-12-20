@@ -64,7 +64,7 @@ import warnings
 
 warnings.filterwarnings("ignore", category=FITSFixedWarning)
 
-from src.blank_frame import inspect_frame
+from src.blank_frame import inspect_frame, inspect_saturation
 
 logger = logging.getLogger("photometry")
 
@@ -245,6 +245,15 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
             filter=str(header.get("FILTER", "")).strip() or None,
             **{k: blank[k] for k in
                ("median", "p999", "star_count", "hot_pixel_count")})
+
+    washed_out = inspect_saturation(raw_data, full_scale)
+    if washed_out:
+        logger.error("%s: %s", os.path.basename(fits_path), washed_out["message"])
+        return None, _rejection(
+            "frame", washed_out["reason_code"], washed_out["message"], fits_path,
+            str(header.get("OBJECT", "")).strip(),
+            filter=str(header.get("FILTER", "")).strip() or None,
+            saturated_fraction=washed_out["saturated_fraction"])
 
     # ── Detector gain ──────────────────────────────────────────────────────────
     # Priority: FITS header EGAIN/CCDGAIN (camera-reported) > config > default
