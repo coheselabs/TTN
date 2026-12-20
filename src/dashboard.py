@@ -47,7 +47,7 @@ from alpaca.focuser import Focuser
 from alpaca.filterwheel import FilterWheel
 from alpaca.autofocus import autofocus_device, AutofocusCancelled, AutofocusError
 from alpaca.covercalibrator import CoverCalibrator
-from src.blank_frame import inspect_frame
+from src.blank_frame import inspect_frame, inspect_saturation
 from src.image_watcher import ImageWatcher
 from src.photometry import run_pipeline as _run_photometry
 from src.photometry import run_survey_pipeline as _run_survey_pipeline
@@ -223,6 +223,7 @@ _state: dict[str, Any] = {
         "state_name":       None,
         "image_ready":      None,
         "blank_frame":      None,  # set when the last frame got no light (#202)
+        "saturated_frame":  None,  # set when the last frame was washed out
         "exposing":         False,
         "exposure_start_ts": None,
         "exposure_duration": None,
@@ -1795,6 +1796,23 @@ def _record_blank_frame(report: Optional[dict], fits_path: str = "",
         _telemetry.event("blank_frame", severity="warning", detail=report)
 
 
+def _record_saturated_frame(report: Optional[dict], fits_path: str = "") -> None:
+    """Publish (or clear) the washed-out flag in /api/status."""
+    with _state_lock:
+        if report:
+            report = dict(
+                report,
+                fits_file=os.path.basename(fits_path) if fits_path else "",
+                at=time.time(),
+            )
+        previous = _state["camera"].get("saturated_frame")
+        _state["camera"]["saturated_frame"] = report
+    if report:
+        logger.error("%s", report["message"])
+        if not previous:  # one event per washed-out stretch, not per frame
+            _telemetry.event("saturated_frame", severity="warning", detail=report)
+
+
 def _selected_filter_name() -> str:
     """Physical filter in the beam: the running schedule item's, else the wheel's."""
     with _sched_lock:
@@ -1925,6 +1943,9 @@ def _capture_image(fits_path: Optional[str] = None,
             inspect_frame(arr_raw, exposure_s=exp_dur,
                           full_scale=camera_number(_cam, "maxadu")),
             fits_path or "", filter_name)
+        _record_saturated_frame(
+            inspect_saturation(arr_raw, camera_number(_cam, "maxadu")),
+            fits_path or "")
 
         # ── Display PNG (stretched for viewing) ───────────────────────────
         mn, mx = float(arr_display.min()), float(arr_display.max())

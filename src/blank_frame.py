@@ -15,6 +15,10 @@ logger = logging.getLogger(__name__)
 
 REASON_CODE = "no_light_reaching_sensor"
 
+SATURATED_REASON_CODE = "sensor_saturated"
+SATURATED_LEVEL = 0.98   # of full scale: the Seestar tops out just under 65535
+SATURATED_FRACTION = 0.5 # of pixels; stars and a bright moon stay far below
+
 MIN_SIZE_PX = 64         # smaller arrays are not science frames
 MIN_EXPOSURE_S = 2.0     # shorter frames can legitimately show no stars
 MAX_STARS = 2            # a couple of noise peaks or warm pixel pairs
@@ -79,6 +83,33 @@ def _smeared_light(lum: np.ndarray) -> bool:
         return False
     sizes = np.bincount(labels.ravel())[1:]
     return int((sizes >= 2).sum()) >= MIN_SMEARED_PATCHES
+
+
+def inspect_saturation(image, full_scale: Optional[float] = None) -> Optional[dict]:
+    """Return a report if most of *image* is at full scale, else None.
+
+    Such a frame holds no measurable stars, at any exposure time.  Never
+    raises; without a known full scale the frame cannot be judged.
+    """
+    try:
+        if not full_scale:
+            return None
+        data = np.asarray(image)
+        fraction = float(np.mean(data >= SATURATED_LEVEL * float(full_scale)))
+        if fraction <= SATURATED_FRACTION:
+            return None
+        return {
+            "reason_code": SATURATED_REASON_CODE,
+            "message": (
+                f"Frame is washed out ({fraction:.0%} of pixels saturated) - "
+                "check for a lamp or bright surface near the telescope, an "
+                "indoor or daytime view, or too long an exposure"
+            ),
+            "saturated_fraction": round(fraction, 3),
+        }
+    except Exception as exc:
+        logger.debug("Saturation check failed: %s", exc)
+        return None
 
 
 def inspect_frame(image, exposure_s: Optional[float] = None,
