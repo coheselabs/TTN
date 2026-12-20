@@ -380,6 +380,14 @@ def _start_together(first):
         def start(self):
             started.append(self.target)
 
+    def thread_factory(*a, **k):
+        # The patch below replaces Thread for the whole process. Record only
+        # what the two requests start, so a thread started meanwhile by code
+        # left running from another test is neither counted nor swallowed.
+        if real_threading.current_thread().name in ("center", "expose"):
+            return _Recorder(*a, **k)
+        return RealThread(*a, **k)
+
     results = {}
 
     def center():
@@ -407,7 +415,7 @@ def _start_together(first):
                 patch.object(dash, "_cam", SimpleNamespace()), \
                 patch.object(dash, "_preview_commands_allowed", return_value=True), \
                 patch.object(dash, "_slew_rejection", return_value=None), \
-                patch.object(dash.threading, "Thread", _Recorder):
+                patch.object(dash.threading, "Thread", thread_factory):
             workers = [RealThread(target=center, name="center"),
                        RealThread(target=expose, name="expose")]
             for w in workers:
