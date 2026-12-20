@@ -61,6 +61,10 @@ def register(app, *, telescope_state, load_config, cloud, set_observer,
     def setup_page():
         return send_from_directory(UI_DIR, "index.html")
 
+    @app.route("/shots/<path:name>")
+    def setup_shot(name):
+        return send_from_directory(UI_DIR / "shots", name)
+
     @app.route("/api/setup/status")
     def setup_status():
         lat, lon = _coordinates(load_config())

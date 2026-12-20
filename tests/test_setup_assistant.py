@@ -1,5 +1,6 @@
 """First-run discovery (offer, never auto-connect), and the setup assistant's endpoints."""
 
+import re
 import unittest
 from unittest.mock import MagicMock
 
@@ -120,6 +121,20 @@ class StatusEndpoint(unittest.TestCase):
         self.assertFalse(none["claude_installed"])
         both = self.status(True, True)
         self.assertTrue(both["claude_installed"])
+
+
+class GuideScreenshots(unittest.TestCase):
+    def test_every_screenshot_the_page_asks_for_is_served(self):
+        app = Flask(__name__)
+        setup_assistant.register(
+            app, telescope_state=lambda: {}, load_config=lambda: {},
+            cloud=lambda: None, set_observer=lambda *a: None)
+        page = (setup_assistant.UI_DIR / "index.html").read_text()
+        names = re.findall(r"shot\('([\w-]+)',", page)
+        self.assertTrue(names)
+        for name in names:
+            with app.test_client().get(f"/shots/{name}.jpg") as response:
+                self.assertEqual(response.status_code, 200, name)
 
 
 class GuestLink(unittest.TestCase):

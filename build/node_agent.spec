@@ -341,6 +341,7 @@ datas = (
     + _pyvo_datas
     + _astap_db_datas
     + [(str(ROOT / "src" / "setup_ui" / "index.html"), "src/setup_ui")]
+    + [(str(ROOT / "src" / "setup_ui" / "shots"), "src/setup_ui/shots")]
 )
 
 # ── ASTAP binary ──────────────────────────────────────────────────────────────
