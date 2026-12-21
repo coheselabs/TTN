@@ -92,13 +92,13 @@ class EndpointTest(_Base):
         self.assertEqual(r.status_code, 200)
         self.assertTrue(body["dry_run"])
         self.assertFalse(body["submitted"])
-        self.assertEqual(body["observer_code"], "SMZA")
+        self.assertEqual(body["observer_code"], "EGBA")
         self.assertEqual(body["submission"]["status"], "dry_run")
         text = body["file_text"]
         self.assertTrue(body["submission"]["file_saved"])
         self.assertIn("previews", pathlib_parts(body["submission"]["audit_dir"]))
         self.assertTrue(any((Path(self.cfg["aavso"]["audit_dir"]) / "previews").rglob("*.txt")))
-        self.assertIn("#OBSCODE=SMZA", text)
+        self.assertIn("#OBSCODE=EGBA", text)
         self.assertIn("W And", text)
         # A preview must not look like a real submission to the status tool.
         self.assertIsNone(dash._state["aavso"]["last_submission"])
@@ -121,11 +121,11 @@ class EndpointTest(_Base):
         post.assert_called_once()
         body = r.get_json()
         self.assertTrue(body["ok"] and body["submitted"])
-        self.assertEqual(body["observer_code"], "SMZA")
+        self.assertEqual(body["observer_code"], "EGBA")
         self.assertEqual(dash._state["aavso"]["last_submission"]["status"], "accepted")
         self.assertIn("W And", dash._state["aavso"]["recent_submissions"])
         # The observation text carries the configured observer code.
-        self.assertIn("#OBSCODE=SMZA", post.call_args[0][0])
+        self.assertIn("#OBSCODE=EGBA", post.call_args[0][0])
 
     def test_accepted_target_is_not_sent_twice(self):
         self._add(_measurement())
