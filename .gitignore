@@ -6,6 +6,7 @@
 .superpowers/
 __pycache__/
 *.pyc
+aavso_submissions/
 venv/
 data/
 dist/
