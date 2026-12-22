@@ -142,7 +142,10 @@ class NativeClockRecoveryTest(unittest.TestCase):
         self.assertTrue(result["clock_corrected"])
         self.assertEqual(result["clock_offset_s"], 0.0)
         self.assertEqual(result["clock_sync_method"], "seestar_native")
-        event.assert_not_called()
+        # A watcher thread left running by another test can report itself down
+        # while the mock is in place; that is not part of the clock sync.
+        self.assertEqual([c for c in event.call_args_list
+                          if c.args[0] != "image_watcher_down"], [])
 
     def test_native_clock_is_tried_automatically_but_not_after_alpaca_success(self):
         # An ignored automatic UTCDate update must be recovered too (#261).
