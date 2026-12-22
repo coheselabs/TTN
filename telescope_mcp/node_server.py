@@ -10,8 +10,9 @@ from __future__ import annotations
 import traceback
 import zlib
 
-from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+
+from .deadline import BoundedMCPServer
 
 #: Frames that belong to Python's or PyInstaller's import machinery.
 _IMPORT_FRAMES = ("pyimod", "pin_pyz_hook", "<frozen importlib")
@@ -37,7 +38,9 @@ def load_failure(exc: BaseException) -> BaseException | None:
     return None
 
 
-class NodeMCPServer(MCPServer):
+class NodeMCPServer(BoundedMCPServer):
+    has_node = True
+
     async def call_tool(self, name, arguments, context=None):
         try:
             return await super().call_tool(name, arguments, context)

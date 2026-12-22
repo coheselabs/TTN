@@ -18,6 +18,12 @@ from ..guard import (GuardError, require_confirmation, require_non_production,
 from ..redact import redact
 
 
+#: Longest node_expose waits for a FITS before handing back the request_id.
+#: 50 one-second frames with their readout budgets added up to 18 minutes of
+#: silent waiting (issue #367).
+EXPOSE_WAIT_MAX_S = 120.0
+
+
 def _read_last_exposure(agent: AgentClient) -> dict | None:
     """camera.last_exposure from node status, or None if the read failed."""
     try:
@@ -562,8 +568,9 @@ def register(server, agent: AgentClient) -> None:
             body["target_name"] = tn
         elif au:
             body["auid"] = au
-        started = agent.post("/api/camera/expose", body,
-                             timeout=max(60.0, seconds * count + 30.0))
+        # The node replies as soon as the capture thread starts, so this does
+        # not grow with the exposure (issue #367).
+        started = agent.post("/api/camera/expose", body, timeout=60.0)
         req = started.get("request_id") if isinstance(started, dict) else None
         if not req or seconds * count > 60:
             if req:
@@ -578,7 +585,8 @@ def register(server, agent: AgentClient) -> None:
             readout = float(started.get("readout_timeout") or 45.0)
         except (TypeError, ValueError):
             readout = 45.0
-        deadline = time.monotonic() + (seconds + readout) * max(1, int(count)) + 60
+        deadline = time.monotonic() + min(
+            (seconds + readout) * max(1, int(count)) + 60, EXPOSE_WAIT_MAX_S)
         last: dict = {}
         while time.monotonic() < deadline:
             time.sleep(1.0)
