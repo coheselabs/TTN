@@ -52,6 +52,17 @@ def heliocentric_jd_utc(t: Time, ra_deg: float, dec_deg: float,
     return float((t.utc + ltt).jd)
 
 
+def jd_utc_from_hjd_utc(hjd_utc: float, ra_deg: float, dec_deg: float) -> float:
+    """The geocentric JD_UTC of an HJD_UTC.
+
+    AAVSO converts the HJD in a submitted file to this before listing it.
+    """
+    t = Time(hjd_utc, format="jd", scale="utc")
+    coord = SkyCoord(ra=ra_deg * u.deg, dec=dec_deg * u.deg)
+    ltt = t.light_travel_time(coord, kind="heliocentric", location=_geocenter())
+    return float((t - ltt).utc.jd)
+
+
 def hjd_utc_from_bjd_tdb(bjd_tdb: float, ra_deg: float, dec_deg: float,
                          location: EarthLocation | None = None) -> float:
     """Convert a stored BJD_TDB back to HJD_UTC.

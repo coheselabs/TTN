@@ -82,3 +82,49 @@ def test_access_check_never_uploads():
             raise AssertionError("the check must not post anything")
 
     assert aavso_webobs.check_access({}, session=Session()).status == "ready"
+
+
+def test_failed_batches_are_not_retried_at_the_new_rate(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    def last(status, hours):
+        at = datetime.now(timezone.utc) - timedelta(hours=hours)
+        monkeypatch.setattr(data_pipeline.db, "query_one",
+                            lambda *a, **k: {"status": status, "submitted_at": at.isoformat()})
+        return data_pipeline._waiting_after_failure({})
+
+    assert last("error", 1) is True
+    assert last("error", 7) is False
+    assert last("accepted", 0.1) is False
+
+
+def test_unconfirmed_observations_are_marked_attempted_not_submitted(monkeypatch, tmp_path):
+    from src import aavso_webobs
+
+    rows = [dict(id=i, node_id="n", target_name="SS Cyg", bjd=2461395.6 + i, hjd=2461395.6 + i,
+                 magnitude=10.9, uncertainty=0.02, filter="CV", airmass=1.2, snr=90,
+                 comparison_stars=9, zp_scatter=0.02, quality_flag="good",
+                 validation_status="single") for i in (1, 2)]
+    updates = []
+    monkeypatch.setattr(data_pipeline.db, "query",
+                        lambda sql, *a: rows if "aavso_attempted_at" in sql else [])
+    monkeypatch.setattr(data_pipeline.db, "query_one", lambda *a: None)
+    monkeypatch.setattr(data_pipeline.db, "execute", lambda *a, **k: None)
+    monkeypatch.setattr(data_pipeline.db, "executemany",
+                        lambda sql, seq: updates.append((sql, list(seq))))
+    monkeypatch.setattr(data_pipeline.ops_alerts, "send", lambda *a, **k: None)
+    monkeypatch.setattr(aavso_webobs, "submit", lambda *a, **k: aavso_webobs.Result(
+        "unconfirmed", delivered=[True, False]))
+    out = data_pipeline.submit_pending_batch({"aavso": {
+        "observer_code": "EGBA", "dry_run": False, "username": "u", "password": "p",
+        "audit_dir": str(tmp_path)}})
+
+    assert out["status"] == "unconfirmed"
+    assert updates[0] == ("UPDATE measurements SET aavso_submitted = 1 WHERE id = %s", [(1,)])
+    assert "aavso_attempted_at" in updates[1][0] and updates[1][1][0][1] == 2
+
+
+def test_time_reference_is_read_from_the_nodes_provenance():
+    ref = data_pipeline._time_ref
+    assert ref({"provenance": {"time": {"time_ref": "mid_exposure"}}}) == "mid_exposure"
+    assert ref({}) == ref({"provenance": None}) == ref({"provenance": {"time": 3}}) == ""

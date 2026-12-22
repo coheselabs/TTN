@@ -9,6 +9,8 @@ import os
 import tempfile
 import time
 import unittest
+
+import pytest
 import unittest.mock
 from datetime import datetime, timezone
 from unittest.mock import patch
@@ -117,3 +119,27 @@ class SkyDriftTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@pytest.mark.parametrize("when,ra_h,dec", [
+    ("2026-12-20T00:30:52", 1.92187, 32.4227),
+    ("2026-12-20T00:59:50", 2.82249, 32.56308),
+    ("2026-12-20T01:04:55", 2.98189, 32.50317),
+])
+def test_the_reported_frames_are_a_mount_that_lost_north(when, ra_h, dec):
+    """Same height as SS Cyg, 134 degrees round the compass, on every frame."""
+    from src.photometry import _lost_north
+    site = {"safety": {"observer": {"latitude": 31.547, "longitude": -99.382}}}
+    turned = _lost_north({"DATE-OBS": when}, 325.6784, 43.5861,
+                         {"solved_ra_hours": ra_h, "solved_dec_deg": dec}, site)
+    assert turned == pytest.approx(134.2, abs=0.6)
+
+
+def test_other_pointing_errors_are_not_blamed_on_north():
+    from src.photometry import _lost_north
+    site = {"safety": {"observer": {"latitude": 31.547, "longitude": -99.382}}}
+    solved = {"solved_ra_hours": 21.7, "solved_dec_deg": 20.0}
+    header = {"DATE-OBS": "2026-12-20T00:30:52"}
+    assert _lost_north(header, 325.6784, 43.5861, solved, site) is None
+    assert _lost_north(header, 325.6784, 43.5861, solved, {}) is None
+    assert _lost_north(header, 325.6784, 43.5861, {}, site) is None

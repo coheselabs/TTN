@@ -52,6 +52,14 @@ def _why(reasons) -> str:
     return f" ({', '.join(parts)})" if parts else ""
 
 
+def _time_ref(payload: dict) -> str:
+    """The node's own account of how it timed the exposure, or ""."""
+    provenance = (payload or {}).get("provenance")
+    timing = provenance.get("time") if isinstance(provenance, dict) else None
+    return str((timing or {}).get("time_ref") or "")[:32] \
+        if isinstance(timing, dict) else ""
+
+
 # ── Ingest ─────────────────────────────────────────────────────────────────────
 
 def ingest_measurement(node_id: str, payload: dict,
@@ -85,14 +93,14 @@ def ingest_measurement(node_id: str, payload: dict,
                     airmass, fwhm, snr, comparison_stars, quality_flag,
                     zero_point, zp_scatter, fits_file, sky_mag, conditions, received_at,
                     item_id, bundle_id, response_fingerprint, instrumental_magnitude,
-                    quality_reasons)
-               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                    time_ref, quality_reasons)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
             (m.node_id, m.target_name, m.bjd, m.hjd, m.magnitude, m.uncertainty,
              m.filter, m.airmass, m.fwhm, m.snr, m.comparison_stars,
              m.quality_flag, m.zero_point, m.zp_scatter, m.fits_file,
              m.sky_mag, json.dumps(conditions or {}), _now(), m.item_id,
              m.bundle_id, m.response_fingerprint, m.instrumental_magnitude,
-             json.dumps(m.quality_reasons or [])),
+             _time_ref(payload), json.dumps(m.quality_reasons or [])),
             returning_id=True,
         )
     except Exception as exc:
@@ -459,6 +467,156 @@ def mark_batch_measurements(batch_id: int) -> None:
                (batch_id,))
 
 
+#: Stacks from nodes that stamped the time the file was saved, minutes after
+#: the exposures (issue #366). Fixed nodes report time_ref mid_exposure.
+_MISTIMED_STACK_SQL = ("(m.fits_file ~ '_coadd[0-9]+_' "
+                       "AND COALESCE(m.time_ref, '') <> 'mid_exposure')")
+#: How far an HJD can be from the geocentric JD AAVSO lists.
+_MAX_LIGHT_TRAVEL_DAYS = 0.006
+
+
+def _reported_magnitude(r: dict) -> tuple:
+    """The (magnitude, uncertainty) a batch reports for a measurement."""
+    if (r.get("calibration_state") == "applied"
+            and r.get("network_magnitude") is not None):
+        unc = r.get("network_uncertainty")
+        return r["network_magnitude"], unc if unc is not None else r["uncertainty"]
+    return r["magnitude"], r["uncertainty"]
+
+
+def _expected_in_archive(rows: list) -> list:
+    """How AAVSO will list each row. Rows must already carry ``_hjd``."""
+    from src.timescales import jd_utc_from_hjd_utc
+
+    out = []
+    for r in rows:
+        jd, extra = r["_hjd"], {"tolerance_days": _MAX_LIGHT_TRAVEL_DAYS}
+        ra, dec = r.get("target_ra_deg"), r.get("target_dec_deg")
+        if ra is not None and dec is not None:
+            try:
+                jd, extra = jd_utc_from_hjd_utc(jd, float(ra), float(dec)), {}
+            except Exception as exc:
+                logger.warning("JD conversion failed for %s: %s",
+                               r.get("target_name"), exc)
+        out.append(aavso_webobs.Expected(
+            name=str(r["target_name"]).replace(",", " "), jd=jd,
+            magnitude=round(float(_reported_magnitude(r)[0]), 3), **extra))
+    return out
+
+
+def _mark_delivered(rows: list, config: dict) -> None:
+    """Record that AAVSO has these observations, and tell their owners."""
+    if not rows:
+        return
+    db.executemany("UPDATE measurements SET aavso_submitted = 1 WHERE id = %s",
+                   [(r["id"],) for r in rows])
+    try:
+        _notify_accepted(rows, config)
+    except Exception as exc:
+        logger.warning("Could not tell members about accepted observations: %s", exc)
+
+
+def _notify_accepted(rows: list, config: dict) -> None:
+    """One message per telescope: its observations are in the AAVSO archive."""
+    from cloud import push
+
+    by_node: dict = {}
+    for r in rows:
+        by_node.setdefault(r["node_id"], []).append(r)
+    for node_id, mine in by_node.items():
+        targets = sorted({r["target_name"] for r in mine})
+        ids = [r["id"] for r in mine]
+        earlier = db.query_one(
+            "SELECT 1 AS x FROM measurements WHERE node_id = %s "
+            "AND aavso_submitted = 1 AND NOT (id = ANY(%s)) LIMIT 1",
+            (node_id, ids))
+        first = not earlier
+        stars = ", ".join(targets[:3]) + (
+            f" and {len(targets) - 3} more" if len(targets) > 3 else "")
+        headline = ("Your first observation is in the AAVSO archive" if first else
+                    f"{len(mine)} observation{'s' if len(mine) != 1 else ''} "
+                    "accepted by AAVSO")
+        detail = (f"Your telescope's measurement of {stars} is now in the archive "
+                  "that professional astronomers use." if first else
+                  f"AAVSO now has your telescope's measurements of {stars}.")
+        payload = json.dumps({"node_id": node_id, "first": first,
+                              "n_observations": len(mine), "targets": targets,
+                              "headline": headline, "message": detail})
+        members = db.query(
+            """SELECT nm.user_id, m.push_token, m.notification_push
+                 FROM node_members nm JOIN members m ON m.user_id = nm.user_id
+                WHERE nm.node_id = %s""", (node_id,))
+        r = mine[0]
+        for member in members:
+            db.execute(
+                "INSERT INTO notifications (user_id, type, payload, sent_at) "
+                "VALUES (%s,%s,%s,%s)",
+                (member["user_id"], "aavso_accepted", payload, _now()))
+            db.execute(
+                """INSERT INTO member_highlights
+                       (user_id, node_id, measurement_id, target_name, target_type,
+                        bjd, magnitude, headline, detail, created_at)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                (member["user_id"], node_id, r["id"], r["target_name"], "AAVSO",
+                 r["bjd"], r["magnitude"], headline, detail, _now()))
+            if member.get("notification_push") and member.get("push_token"):
+                push.send(fcm_token=member["push_token"], title=headline, body=detail,
+                          data={"type": "aavso_accepted", "node_id": node_id},
+                          config=config)
+
+
+def reconcile_with_archive(config: dict) -> int:
+    """Look in the AAVSO archive for observations that are never sent by
+    themselves: ones whose upload was left unconfirmed, and stacks with an
+    unreliable time that someone may have uploaded by hand. Returns how many
+    were found there and marked."""
+    cfg = config.get("aavso", {})
+    since = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
+    rows = db.query(
+        f"""SELECT m.*, t.ra_deg AS target_ra_deg, t.dec_deg AS target_dec_deg
+              FROM measurements m
+              LEFT JOIN targets t ON t.name = m.target_name
+             WHERE m.aavso_submitted = 0
+               AND m.quality_flag IN ('good', 'acceptable')
+               AND m.received_at > %s AND m.bjd >= %s
+               AND m.target_name !~ %s
+               AND (COALESCE(m.aavso_attempted_at, '') <> ''
+                    OR {_MISTIMED_STACK_SQL})
+             ORDER BY m.target_name, m.bjd LIMIT 500""",
+        (since, float(cfg.get("observed_after_jd") or 0), EXOPLANET_NAME_PATTERN))
+    rows, _undatable = _partition_by_reportable_date(rows)
+    if not rows:
+        return 0
+    flags = aavso_webobs.find_delivered(_expected_in_archive(rows), cfg)
+    if flags is None:
+        return 0
+    found = [r for r, there in zip(rows, flags) if there]
+    _mark_delivered(found, config)
+    logger.info("AAVSO archive check: %d of %d held observation(s) are there",
+                len(found), len(rows))
+    return len(found)
+
+
+def _waiting_after_failure(cfg: dict) -> bool:
+    """True while the last failed batch is too recent to try again.
+
+    Batches are attempted often so a new observation is not kept waiting, but
+    a refused password must not be retried at that rate.
+    """
+    last = db.query_one("SELECT status, submitted_at FROM aavso_batches "
+                        "ORDER BY id DESC LIMIT 1")
+    if not last or last["status"] in ("accepted", "dry_run"):
+        return False
+    try:
+        at = datetime.fromisoformat(str(last["submitted_at"]))
+    except ValueError:
+        return False
+    if at.tzinfo is None:
+        at = at.replace(tzinfo=timezone.utc)
+    wait = timedelta(hours=float(cfg.get("retry_after_failure_hours", 6.0)))
+    return datetime.now(timezone.utc) - at < wait
+
+
 def submit_pending_batch(config: dict) -> dict:
     """
     Collect every quality-filtered, validated, not-yet-submitted measurement,
@@ -466,7 +624,10 @@ def submit_pending_batch(config: dict) -> dict:
     code, and POST to WebObs.
 
     Single-node measurements are held back for `single_node_holdback_hours`
-    (default 6) to give other nodes a chance to confirm them first.
+    (default 6) to give other nodes a chance to confirm them first. A
+    telescope with nothing in the archive yet waits
+    `first_observation_holdback_hours` (default 1), so a new member sees their
+    first observation arrive the same day.
     """
     aavso_cfg = config.get("aavso", {})
     observer_code = (aavso_cfg.get("observer_code") or "").upper().strip()
@@ -479,16 +640,26 @@ def submit_pending_batch(config: dict) -> dict:
         mark_batch_measurements(b["id"])
 
     holdback_h = float(aavso_cfg.get("single_node_holdback_hours", 6.0))
-    cutoff = (datetime.now(timezone.utc) - timedelta(hours=holdback_h)).isoformat()
+    first_h = min(holdback_h,
+                  float(aavso_cfg.get("first_observation_holdback_hours", 1.0)))
+    now = datetime.now(timezone.utc)
+    cutoff = (now - timedelta(hours=holdback_h)).isoformat()
+    first_cutoff = (now - timedelta(hours=first_h)).isoformat()
 
     rows = db.query(
-        """SELECT m.*, t.ra_deg AS target_ra_deg, t.dec_deg AS target_dec_deg
+        f"""SELECT m.*, t.ra_deg AS target_ra_deg, t.dec_deg AS target_dec_deg
              FROM measurements m
              LEFT JOIN targets t ON t.name = m.target_name
             WHERE m.aavso_submitted = 0
+              AND COALESCE(m.aavso_attempted_at, '') = ''
+              AND NOT {_MISTIMED_STACK_SQL}
               AND m.quality_flag IN ('good', 'acceptable')
               AND (m.validation_status = 'consistent'
-                   OR (m.validation_status = 'single' AND m.received_at < %s))
+                   OR (m.validation_status = 'single' AND m.received_at <
+                       CASE WHEN EXISTS (SELECT 1 FROM measurements d
+                                          WHERE d.node_id = m.node_id
+                                            AND d.aavso_submitted = 1)
+                            THEN %s ELSE %s END))
               -- Transit photometry belongs in AAVSO's exoplanet database, not
               -- in a variable-star file. Filtered here so it cannot fill the
               -- LIMIT and starve the rest.
@@ -496,7 +667,7 @@ def submit_pending_batch(config: dict) -> dict:
               AND m.target_name !~ %s
               AND m.bjd >= %s
             ORDER BY m.target_name, m.bjd LIMIT 500""",
-        (cutoff, EXOPLANET_NAME_PATTERN,
+        (cutoff, first_cutoff, EXOPLANET_NAME_PATTERN,
          float(aavso_cfg.get("observed_after_jd") or 0)),
     )
     if not rows:
@@ -511,6 +682,11 @@ def submit_pending_batch(config: dict) -> dict:
         return {"status": "empty",
                 "message": "no pending measurements with a reportable date"}
 
+    dry_run = aavso_cfg.get("dry_run", True)
+    if not dry_run and _waiting_after_failure(aavso_cfg):
+        return {"status": "waiting", "n_obs": len(rows),
+                "message": "the last batch failed; waiting before trying again"}
+
     text = _format_batch(rows, observer_code, aavso_cfg)
 
     audit_dir = Path(aavso_cfg.get("audit_dir", "cloud_data/aavso_batches"))
@@ -520,20 +696,29 @@ def submit_pending_batch(config: dict) -> dict:
     file_path.write_text(text, encoding="utf-8")
 
     response_path = None
-    if aavso_cfg.get("dry_run", True):
+    delivered = None
+    if dry_run:
         status, accepted, rejected, message = "dry_run", 0, 0, "dry_run: saved, not POSTed"
     else:
-        status, accepted, rejected, message, response_path = _post_batch(
+        result, response_path = _upload_batch(
             text, aavso_cfg.get("username", ""), aavso_cfg.get("password", ""),
-            aavso_cfg.get("submit_url", _WEBOBS_URL),
-            aavso_cfg=aavso_cfg, file_path=file_path)
+            aavso_cfg.get("submit_url", _WEBOBS_URL), aavso_cfg=aavso_cfg,
+            file_path=file_path, expected=_expected_in_archive(rows))
+        status, accepted, rejected, message = (
+            result.status, result.accepted, result.rejected, result.message)
+        delivered = result.delivered
 
     # dry_run never POSTs, so these measurements must stay pending -- marking
     # them submitted here would permanently exclude them once dry_run is
     # turned back off (the batch file is still written each run either way).
-    if status == "accepted":
-        db.executemany("UPDATE measurements SET aavso_submitted = 1 WHERE id = %s",
-                       [(r["id"],) for r in rows])
+    if status in ("accepted", "unconfirmed"):
+        flags = delivered or [status == "accepted"] * len(rows)
+        _mark_delivered([r for r, there in zip(rows, flags) if there], config)
+        # Submit was pressed for the others too. Sending them again could
+        # duplicate them, so from here on they are only looked for.
+        db.executemany(
+            "UPDATE measurements SET aavso_attempted_at = %s WHERE id = %s",
+            [(_now(), r["id"]) for r, there in zip(rows, flags) if not there])
 
     db.execute(
         """INSERT INTO aavso_batches
@@ -579,6 +764,10 @@ def check_aavso_access(config: dict) -> str:
     if result.status != "ready":
         ops_alerts.send(f"🔴 AAVSO sign-in check failed: {result.message}", config)
         return result.status
+    try:
+        reconcile_with_archive(config)
+    except Exception as exc:
+        logger.warning("AAVSO archive check failed: %s", exc)
     code = cfg["observer_code"].upper().strip()
     logger.info("AAVSO sign-in check passed: upload form found; observer code %s "
                 "%s on the page", code,
@@ -634,12 +823,7 @@ def _format_batch(rows: list, observer_code: str, aavso_cfg: dict) -> str:
     for r in rows:
         name = str(r["target_name"]).replace(",", " ")
         amass = f"{r['airmass']:.2f}" if r["airmass"] is not None else "na"
-        applied = (r.get("calibration_state") == "applied"
-                   and r.get("network_magnitude") is not None)
-        magnitude = r["network_magnitude"] if applied else r["magnitude"]
-        uncertainty = (r.get("network_uncertainty")
-                       if applied and r.get("network_uncertainty") is not None
-                       else r["uncertainty"])
+        magnitude, uncertainty = _reported_magnitude(r)
         notes = "|".join([
             f"node={r['node_id']}",
             f"snr={r['snr'] if r['snr'] is not None else 'na'}",
@@ -665,9 +849,19 @@ def _format_batch(rows: list, observer_code: str, aavso_cfg: dict) -> str:
 
 def _post_batch(text: str, username: str, password: str, url: str,
                 aavso_cfg: dict = None, file_path: Path | None = None) -> tuple:
+    """``_upload_batch`` as (status, accepted, rejected, message, response_path)."""
+    result, response_path = _upload_batch(text, username, password, url,
+                                          aavso_cfg, file_path)
+    return (result.status, result.accepted, result.rejected, result.message,
+            response_path)
+
+
+def _upload_batch(text: str, username: str, password: str, url: str,
+                  aavso_cfg: dict = None, file_path: Path | None = None,
+                  expected: list = None) -> tuple:
     """Upload a batch through WebObs 2.0.
 
-    Returns (status, accepted, rejected, message, response_path) — response_path
+    Returns (Result, response_path) — response_path
     is the file the raw response body was persisted to (mirroring the node's
     ``*_response.txt``), or None when there was no response to save (no
     credentials, request exception) or the save itself failed.
@@ -683,9 +877,10 @@ def _post_batch(text: str, username: str, password: str, url: str,
     if url:
         cfg.setdefault("submit_url", url)
     if not any((cfg.get("username"), cfg.get("password"), cfg.get("session_cookie"))):
-        return "skipped", 0, 0, "aavso credentials not configured", None
+        return aavso_webobs.Result(
+            "skipped", message="aavso credentials not configured"), None
 
-    result = aavso_webobs.submit(text, "aavso_batch.txt", cfg)
+    result = aavso_webobs.submit(text, "aavso_batch.txt", cfg, expected=expected)
 
     # Always log status + body snippet, on every path — success, non-2xx or
     # unrecognised body (issue #87).
@@ -706,8 +901,7 @@ def _post_batch(text: str, username: str, password: str, url: str,
         except OSError as exc:
             logger.warning("Could not save WebObs batch response file: %s", exc)
 
-    return (result.status, result.accepted, result.rejected,
-            result.message, response_path)
+    return result, response_path
 
 
 # ── Raw image storage ──────────────────────────────────────────────────────────

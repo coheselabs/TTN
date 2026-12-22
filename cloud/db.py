@@ -467,6 +467,12 @@ _COLUMN_MIGRATIONS: list[tuple[str, str, str]] = [
     # BJD, and the two differ by ~68 s, so the reportable timestamp is stored
     # rather than derived at submission time.
     ("measurements", "hjd", "DOUBLE PRECISION"),
+    # How the node derived the timestamp: mid_exposure, exposure_start or
+    # system_clock. Empty from nodes older than this column.
+    ("measurements", "time_ref", "TEXT DEFAULT ''"),
+    # Set when Submit was pressed at AAVSO but nothing showed the observation
+    # arrived. It is looked for from then on, never sent again by itself.
+    ("measurements", "aavso_attempted_at", "TEXT DEFAULT ''"),
     ("nodes", "clock_skew_s", "DOUBLE PRECISION"),
     ("nodes", "clock_qualified_at", "TEXT DEFAULT ''"),
     ("calibration_samples", "catalog_band", "TEXT DEFAULT ''"),

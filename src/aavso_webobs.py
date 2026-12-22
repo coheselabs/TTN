@@ -42,9 +42,10 @@ Public API::
 
 import logging
 import re
+import time
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
-from typing import List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urljoin, urlsplit
 
 from src.shared_models import expand_env
@@ -72,6 +73,26 @@ _SUCCESS_PHRASE_RE = re.compile(
     r"were uploaded|were submitted|are now in the archive)",
     re.IGNORECASE,
 )
+# The page shown after "Continue": the observations are listed, nothing is sent
+# until "Submit" is pressed. It is the upload page itself, at the same address
+# and with the same form, so only its wording and buttons tell them apart.
+_PREVIEW_RE = re.compile(r"submission preview|review your submission",
+                         re.IGNORECASE)
+_CONTINUE_LABEL_RE = re.compile(r"\b(continue|preview|next)\b", re.IGNORECASE)
+_MESSAGE_CLASS_RE = re.compile(
+    r"(errorlist|invalid-feedback|alert-danger|alert-error|text-danger|"
+    r"messages?\b)", re.IGNORECASE)
+
+# The signed-in account's own observations, as the archive holds them.
+_MY_OBSERVATIONS_PATH = "/v2/data/search/user/"
+# The site's default page size. Asking for more is answered with a human check,
+# which is AAVSO's to set and not ours to get around.
+_LIST_PAGE_SIZE = 25
+_LIST_MAX_PAGES = 20
+_LIST_PAUSE_S = 1.0
+_VERIFY_ATTEMPTS = 3
+_VERIFY_WAIT_S = 5.0
+
 _ERROR_RE = re.compile(r"\b(error|errors|reject|rejected|invalid|fail|failed)\b",
                        re.IGNORECASE)
 
@@ -94,13 +115,31 @@ _MAX_LOGIN_HOPS = 6
 class Result:
     """Outcome of one upload attempt."""
 
-    status: str                      # "accepted" | "rejected" | "error"
+    # "accepted" | "rejected" | "error" | "unconfirmed" (Submit was pressed but
+    # nothing shows the archive took it)
+    status: str
     accepted: int = 0
     rejected: int = 0
     message: str = ""
     http_status: Optional[int] = None
     response_text: str = ""
     content_type: str = ""
+    # One flag per ``expected`` observation: is it in the archive? None when
+    # the caller gave nothing to check.
+    delivered: Optional[List[bool]] = None
+
+
+@dataclass
+class Expected:
+    """One observation to look for in the account's own AAVSO list.
+
+    ``jd`` is the geocentric Julian date AAVSO lists, not the HJD in the file.
+    """
+
+    name: str
+    jd: float
+    magnitude: float
+    tolerance_days: float = 0.0003
 
 
 # ── HTML form discovery ────────────────────────────────────────────────────────
@@ -117,10 +156,22 @@ class Form:
     has_file: bool = False
     file_field: Optional[str] = None
     has_password: bool = False
+    # Named submit buttons. A browser sends only the one that was pressed.
+    buttons: List[Tuple[str, str]] = field(default_factory=list)
+    # Select name -> [(option value, option text)].
+    options: Dict[str, List[Tuple[str, str]]] = field(default_factory=dict)
 
-    def payload(self) -> List[Tuple[str, str]]:
-        """The form's fields as requests-style (name, value) pairs."""
-        return list(self.fields)
+    def payload(self, press: Tuple[str, str] = None) -> List[Tuple[str, str]]:
+        """The form's fields as requests-style (name, value) pairs.
+
+        ``press`` names the button to click. Without it every named button is
+        sent, which the sign-in pages accept.
+        """
+        return self.fields + ([press] if press else self.buttons)
+
+    def button(self, pattern) -> Optional[Tuple[str, str]]:
+        """The first named button whose caption matches ``pattern``."""
+        return next((b for b in self.buttons if pattern.search(b[1])), None)
 
 
 class _FormParser(HTMLParser):
@@ -129,6 +180,15 @@ class _FormParser(HTMLParser):
         self.forms: List[Form] = []
         self._form: Optional[Form] = None
         self._button_text: Optional[List[str]] = None
+        self._select: Optional[str] = None
+        self._selected: Optional[str] = None
+        self._option: Optional[List[str]] = None
+
+    def _end_option(self) -> None:
+        if self._option is not None and self._form is not None and self._select:
+            value, text = self._option[0], "".join(self._option[1:]).strip()
+            self._form.options[self._select].append((value, text))
+        self._option = None
 
     def handle_starttag(self, tag: str, attrs) -> None:
         a = {k.lower(): (v if v is not None else "") for k, v in attrs}
@@ -156,10 +216,14 @@ class _FormParser(HTMLParser):
                     self._form.text_fields.append(name)
             elif itype in ("submit", "image"):
                 if name:
-                    self._form.fields.append((name, a.get("value", "")))
+                    self._form.buttons.append((name, a.get("value", "")))
                 self._form.labels.append(a.get("value", ""))
             elif itype == "button":
                 self._form.labels.append(a.get("value", ""))
+            elif itype in ("checkbox", "radio"):
+                # Browsers leave an unticked box out of the request.
+                if name and "checked" in a:
+                    self._form.fields.append((name, a.get("value") or "on"))
             elif name:
                 self._form.fields.append((name, a.get("value", "")))
                 if itype in ("", "text", "email", "tel"):
@@ -167,19 +231,40 @@ class _FormParser(HTMLParser):
         elif tag == "button":
             self._button_text = []
             if a.get("name"):
-                self._form.fields.append((a["name"], a.get("value", "")))
+                self._form.buttons.append((a["name"], a.get("value", "")))
+        elif tag == "select" and a.get("name"):
+            self._select, self._selected = a["name"], None
+            self._form.options[self._select] = []
+        elif tag == "option" and self._select:
+            self._end_option()
+            self._option = [a.get("value", "")]
+            if "selected" in a:
+                self._selected = a.get("value", "")
         elif tag == "textarea" and a.get("name"):
             self._form.fields.append((a["name"], ""))
 
     def handle_data(self, data: str) -> None:
         if self._button_text is not None:
             self._button_text.append(data)
+        if self._option is not None:
+            self._option.append(data)
 
     def handle_endtag(self, tag: str) -> None:
         if tag == "button" and self._button_text is not None:
             if self._form is not None:
                 self._form.labels.append(" ".join(self._button_text).strip())
             self._button_text = None
+        elif tag == "option":
+            self._end_option()
+        elif tag == "select" and self._select:
+            self._end_option()
+            options = self._form.options[self._select] if self._form else []
+            value = self._selected
+            if value is None and options:
+                value = options[0][0]
+            if self._form is not None and value is not None:
+                self._form.fields.append((self._select, value))
+            self._select = None
         elif tag == "form":
             self._form = None
             self._button_text = None
@@ -244,6 +329,197 @@ def _find_confirm_form(forms: Sequence[Form],
         if _CONFIRM_LABEL_RE.search(labels) and not _CANCEL_LABEL_RE.search(labels):
             return form
     return None
+
+
+def _find_preview_submit(text: str, forms: Sequence[Form]
+                         ) -> Optional[Tuple[Form, Tuple[str, str]]]:
+    """WebObs 2.0's preview page: its form and the button that submits it.
+
+    The form still has a file field and posts to the upload address, so
+    ``_find_confirm_form`` cannot see it.
+    """
+    if not _PREVIEW_RE.search(_visible_text(text)):
+        return None
+    for form in forms:
+        if form.has_password or form.method != "post":
+            continue
+        # "Submit" before "Submit and Return".
+        button = (form.button(re.compile(r"^\s*submit\s*$", re.IGNORECASE))
+                  or form.button(re.compile(r"^\s*submit\b", re.IGNORECASE)))
+        if button:
+            return form, button
+    return None
+
+
+def _set_option(data: List[Tuple[str, str]], form: Form, name: str,
+                wanted: str) -> List[Tuple[str, str]]:
+    """Choose the option whose text starts with ``wanted``, if there is one."""
+    for value, text in form.options.get(name, []):
+        if text.lower().startswith(wanted.lower()):
+            return [(k, value if k == name else v) for k, v in data]
+    return data
+
+
+def _file_mode(data: List[Tuple[str, str]], form: Form,
+               document: str) -> List[Tuple[str, str]]:
+    """Set the page's "File" mode and the observation type the file declares."""
+    data = _set_option(data, form, "_obscount", "File")
+    match = re.search(r"^#OBSTYPE=(\w+)", document, re.MULTILINE | re.IGNORECASE)
+    return _set_option(data, form, "obstype", match.group(1)) if match else data
+
+
+# ── Reading a page ─────────────────────────────────────────────────────────────
+
+_VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link",
+              "meta", "source", "track", "wbr"}
+
+
+class _TextParser(HTMLParser):
+    """Text a reader would see, the page's own messages, and table rows."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.text: List[str] = []
+        self.messages: List[str] = []
+        self.rows: List[List[str]] = []
+        self._stack: List[Tuple[str, bool, bool]] = []   # tag, hidden, message
+        self._cell: Optional[List[str]] = None
+
+    def handle_starttag(self, tag: str, attrs) -> None:
+        if tag in _VOID_TAGS:
+            return
+        a = {k.lower(): (v or "") for k, v in attrs}
+        hidden, message = self._stack[-1][1:] if self._stack else (False, False)
+        style = a.get("style", "").replace(" ", "").lower()
+        hidden = (hidden or tag in ("script", "style", "template", "title")
+                  or "display:none" in style)
+        if not message and _MESSAGE_CLASS_RE.search(a.get("class", "")):
+            message = True
+            self.messages.append("")
+        self._stack.append((tag, hidden, message))
+        if tag == "tr":
+            self.rows.append([])
+        elif tag == "td":
+            self._cell = []
+
+    def handle_data(self, data: str) -> None:
+        hidden, message = self._stack[-1][1:] if self._stack else (False, False)
+        if hidden:
+            return
+        self.text.append(data)
+        if message:
+            self.messages[-1] += " " + data
+        if self._cell is not None:
+            self._cell.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "td" and self._cell is not None:
+            if self.rows:
+                self.rows[-1].append(" ".join("".join(self._cell).split()))
+            self._cell = None
+        for i in range(len(self._stack) - 1, -1, -1):
+            if self._stack[i][0] == tag:
+                del self._stack[i:]
+                break
+
+
+def _read(html: str) -> _TextParser:
+    parser = _TextParser()
+    try:
+        parser.feed(html or "")
+        parser.close()
+    except Exception as exc:
+        logger.warning("Could not fully read a WebObs page: %s", exc)
+    return parser
+
+
+def _visible_text(html: str) -> str:
+    return " ".join(" ".join(_read(html).text).split())
+
+
+def _page_messages(html: str) -> str:
+    """What the page itself says went wrong, or ""."""
+    seen = []
+    for message in _read(html).messages:
+        message = " ".join(message.split())
+        if message and message not in seen:
+            seen.append(message)
+    return "; ".join(seen)[:400]
+
+
+# ── What the archive already holds ─────────────────────────────────────────────
+
+def _my_observations(session, url: str, name: str, jd_min: float, jd_max: float,
+                     timeout: float) -> Optional[List[Tuple[float, float]]]:
+    """(JD, magnitude) of the account's observations of one star, or None when
+    the list could not be read."""
+    found: List[Tuple[float, float]] = []
+    for page_no in range(1, _LIST_MAX_PAGES + 1):
+        params = {"target": name, "start_date": f"{jd_min:.4f}",
+                  "end_date": f"{jd_max:.4f}", "submit": "Search"}
+        if page_no > 1:
+            params["page"] = str(page_no)
+            time.sleep(_LIST_PAUSE_S)
+        page = session.get(urljoin(url, _MY_OBSERVATIONS_PATH), params=params,
+                           timeout=timeout, allow_redirects=True)
+        text = getattr(page, "text", "") or ""
+        if _human_check(page):
+            logger.warning("AAVSO asked for a human check on the observation list")
+            return None
+        if _needs_sign_in(page) or (getattr(page, "status_code", 200) or 200) >= 400:
+            return None
+        rows = [r for r in _read(text).rows if r]
+        if not rows:
+            return None                  # not the list page as we know it
+        if any("no observations found" in " ".join(r).lower() for r in rows):
+            return found
+        for cells in rows:
+            try:                         # tick box, target, JD, UTC, magnitude …
+                found.append((float(cells[2]), float(cells[4].lstrip("<"))))
+            except (IndexError, ValueError):
+                return None
+        if len(rows) < _LIST_PAGE_SIZE:
+            return found
+    return None
+
+
+def _in_archive(session, url: str, expected: Sequence[Expected],
+                timeout: float) -> Optional[List[bool]]:
+    """Which of ``expected`` the account already has, or None if unreadable."""
+    flags = [False] * len(expected)
+    by_name: Dict[str, List[int]] = {}
+    for i, obs in enumerate(expected):
+        by_name.setdefault(obs.name, []).append(i)
+    for n, (name, indexes) in enumerate(by_name.items()):
+        if n:
+            time.sleep(_LIST_PAUSE_S)
+        jds = [expected[i].jd for i in indexes]
+        listed = _my_observations(session, url, name, min(jds) - 0.02,
+                                  max(jds) + 0.02, timeout)
+        if listed is None:
+            return None
+        for i in indexes:
+            obs = expected[i]
+            near = [entry for entry in listed
+                    if abs(entry[0] - obs.jd) <= obs.tolerance_days
+                    and abs(entry[1] - obs.magnitude) < 0.0015]
+            if near:
+                # One listed observation accounts for one of ours.
+                listed.remove(min(near, key=lambda e: abs(e[0] - obs.jd)))
+                flags[i] = True
+    return flags
+
+
+def _without_rows(text: str, skip: Sequence[bool]) -> str:
+    """The document less the data rows flagged in ``skip`` (in file order)."""
+    out, i = [], 0
+    for line in text.splitlines():
+        if line.strip() and not line.startswith("#"):
+            i += 1
+            if skip[i - 1]:
+                continue
+        out.append(line)
+    return "\n".join(out) + "\n"
 
 
 # ── Sign-in state ──────────────────────────────────────────────────────────────
@@ -424,8 +700,22 @@ def _content_type(resp) -> str:
         return ""
 
 
+def _human_check(resp) -> bool:
+    """AAVSO's firewall wants a person to answer a challenge."""
+    headers = getattr(resp, "headers", None) or {}
+    return bool(headers.get("x-amzn-waf-action"))
+
+
 def _http_error(resp, stage: str) -> Optional[Result]:
     status = getattr(resp, "status_code", None)
+    if _human_check(resp):
+        return Result(
+            "error",
+            message=(f"WebObs 2.0 {stage}: AAVSO asked for a human check, so this "
+                     "needs a person signed in to AAVSO"),
+            http_status=status, response_text=getattr(resp, "text", "") or "",
+            content_type=_content_type(resp),
+        )
     if status is not None and status >= 400:
         return Result(
             "error", message=f"WebObs 2.0 {stage}: HTTP {status}",
@@ -448,18 +738,28 @@ def _classify(resp) -> Result:
                       message=f"accepted={accepted}",
                       http_status=status_code, response_text=text)
 
-    # A preview that was never confirmed is the most likely way to get here:
-    # it lists the observations without saying they were submitted.
-    if _find_confirm_form(parse_forms(text, getattr(resp, "url", "") or "")):
+    # A preview that was never confirmed lists the observations without saying
+    # they were submitted.
+    forms = parse_forms(text, getattr(resp, "url", "") or "")
+    messages = _page_messages(text)
+    if _find_preview_submit(text, forms) or _find_confirm_form(forms):
         return Result(
             "error",
-            message=("WebObs 2.0 returned its preview page and nothing was confirmed "
-                     "(aavso.auto_confirm is off)"),
+            message=("WebObs 2.0 returned its preview page and nothing was submitted"
+                     + (f": {messages}" if messages else "")),
             http_status=status_code, response_text=text,
         )
 
-    if _ERROR_RE.search(text):
-        return Result("rejected", rejected=1, message="WebObs 2.0 reported errors",
+    # Only what the page shows counts: its scripts and the form's own labels
+    # ("Magnitude Error") use the same words as a rejection.
+    if messages and _ERROR_RE.search(messages) or (
+            messages and _find_upload_form(forms) is not None):
+        return Result("rejected", rejected=1, message=f"WebObs 2.0 said: {messages}",
+                      http_status=status_code, response_text=text)
+    visible = _visible_text(text)
+    if _find_upload_form(forms) is None and (hit := _ERROR_RE.search(visible)):
+        around = visible[max(0, hit.start() - 120):hit.end() + 180].strip()
+        return Result("rejected", rejected=1, message=f"WebObs 2.0 said: {around}",
                       http_status=status_code, response_text=text)
 
     # An HTTP 200 with no count is NOT a success: the apps.aavso.org stack
@@ -557,9 +857,82 @@ def check_access(aavso_cfg: dict = None, *, session=None) -> Result:
                 pass
 
 
+def find_delivered(expected: Sequence[Expected], aavso_cfg: dict = None, *,
+                   session=None) -> Optional[List[bool]]:
+    """Which of ``expected`` the account's archive list shows. Sends nothing.
+
+    None when the list could not be read. Never raises.
+    """
+    cfg = aavso_cfg or {}
+    owns_session = session is None
+    try:
+        url = submission_url(cfg)
+        session = session or build_session(cfg)
+        timeout = float(cfg.get("timeout_seconds") or 60)
+        _page, failure = _open_submission_page(
+            session, url,
+            str(expand_env(cfg.get("username")) or "").strip(),
+            str(expand_env(cfg.get("password")) or "").strip(), timeout)
+        if failure is not None:
+            logger.warning("Could not check the AAVSO archive: %s", failure.message)
+            return None
+        return _in_archive(session, url, expected, timeout)
+    except Exception as exc:
+        logger.warning("Could not check the AAVSO archive: %s", exc)
+        return None
+    finally:
+        if owns_session and session is not None:
+            try:
+                session.close()
+            except Exception:
+                pass
+
+
+def _verify(result: Result, session, url: str, expected: Sequence[Expected],
+            already: Sequence[bool], timeout: float) -> None:
+    """Let the archive's own list decide what was delivered.
+
+    Its answer replaces the page's wording, except that an explicit success
+    message stands if the list has not caught up yet.
+    """
+    flags = None
+    for attempt in range(_VERIFY_ATTEMPTS):
+        if attempt:
+            time.sleep(_VERIFY_WAIT_S)
+        try:
+            flags = _in_archive(session, url, expected, timeout)
+        except Exception as exc:
+            logger.warning("Could not check the AAVSO archive: %s", exc)
+            flags = None
+        if flags and all(flags):
+            break
+    said = result.message
+    if flags and (all(flags) or sum(flags) > sum(already)):
+        result.status, result.delivered = "accepted", flags
+        result.accepted, result.rejected = sum(flags), 0
+        result.message = f"{sum(flags)} of {len(flags)} found in the AAVSO archive"
+        if not all(flags):
+            result.message += f" ({said})"
+    elif result.status == "accepted":
+        result.delivered = [True] * len(expected)
+        result.accepted += sum(already)
+        result.message += " (not in the archive's list yet)"
+    else:
+        result.delivered = flags or list(already)
+        if result.status == "error":
+            result.status = "unconfirmed"
+        result.message = f"Submit was pressed, but the archive does not list it: {said}"
+
+
 def submit(text: str, filename: str, aavso_cfg: dict = None, *,
-           session=None, timeout: float = None) -> Result:
+           session=None, timeout: float = None,
+           expected: Sequence[Expected] = None) -> Result:
     """Upload one Extended Format document to WebObs 2.0.
+
+    ``expected`` describes the document's rows, in order. With it, rows the
+    archive already has are left out, and the archive's own list decides which
+    were delivered (``Result.delivered``). Nothing is sent if that list cannot
+    be read, so a retry can never submit an observation twice.
 
     ``filename`` must end in .txt/.csv/.tsv — AAVSO rejects anything else.
     ``session`` is injectable for tests.  Never raises; a failure is a
@@ -583,10 +956,27 @@ def submit(text: str, filename: str, aavso_cfg: dict = None, *,
         form = _find_upload_form(parse_forms(getattr(page, "text", "") or "",
                                              getattr(page, "url", "") or url))
 
+        already = None
+        if expected:
+            already = _in_archive(session, url, expected, timeout)
+            if already is None:
+                return Result("error", message=(
+                    "could not read the account's own observations on AAVSO, so "
+                    "nothing was sent (it might have been a duplicate)"))
+            if all(already):
+                return Result("accepted", accepted=len(expected), delivered=already,
+                              message="already in the AAVSO archive")
+            if any(already):
+                logger.info("%d of %d observations are already in the AAVSO "
+                            "archive; sending the rest", sum(already), len(expected))
+                text = _without_rows(text, already)
+
+        press = form.button(_CONTINUE_LABEL_RE)
+        data = _file_mode(form.payload(press), form, text)
         logger.info("Uploading %d bytes to WebObs 2.0: POST %s", len(text), form.action)
         try:
             resp = session.post(
-                form.action, data=form.payload(),
+                form.action, data=data,
                 files={form.file_field: (filename, text, "text/plain")},
                 headers=_referer(page), timeout=timeout, allow_redirects=True,
             )
@@ -606,23 +996,34 @@ def submit(text: str, filename: str, aavso_cfg: dict = None, *,
         if (error := _http_error(resp, "upload")) is not None:
             return error
 
+        pressed_submit = False
         if auto_confirm:
-            confirm = _find_confirm_form(
-                parse_forms(getattr(resp, "text", "") or "",
-                            getattr(resp, "url", "") or form.action),
-                exclude_action=form.action,
-            )
+            page_text = getattr(resp, "text", "") or ""
+            forms = parse_forms(page_text, getattr(resp, "url", "") or form.action)
+            confirm_args = {}
+            preview = _find_preview_submit(page_text, forms)
+            if preview is not None:
+                confirm, button = preview
+                confirm_data = _file_mode(confirm.payload(button), confirm, text)
+                if confirm.file_field:
+                    # A browser cannot refill a file field; it posts it empty.
+                    confirm_args["files"] = {
+                        confirm.file_field: ("", "", "application/octet-stream")}
+            else:
+                confirm = _find_confirm_form(forms, exclude_action=form.action)
+                confirm_data = confirm.payload() if confirm is not None else None
             if confirm is not None:
+                pressed_submit = True
                 logger.info("Confirming WebObs 2.0 preview: POST %s", confirm.action)
                 try:
-                    resp = session.post(confirm.action, data=confirm.payload(),
+                    resp = session.post(confirm.action, data=confirm_data,
                                         headers=_referer(resp), timeout=timeout,
-                                        allow_redirects=True)
+                                        allow_redirects=True, **confirm_args)
                 except requests.exceptions.Timeout:
-                    return Result("error",
+                    return Result("unconfirmed",
                                   message=f"WebObs 2.0 confirm timed out after {timeout:.0f} s")
                 except requests.exceptions.ConnectionError as exc:
-                    return Result("error", message=f"connection error: {exc}")
+                    return Result("unconfirmed", message=f"connection error: {exc}")
                 if _needs_sign_in(resp):
                     return Result(
                         "error",
@@ -636,6 +1037,11 @@ def submit(text: str, filename: str, aavso_cfg: dict = None, *,
 
         result = _classify(resp)
         result.content_type = _content_type(resp)
+        if expected and (pressed_submit or result.status == "accepted"):
+            _verify(result, session, url, expected, already, timeout)
+        elif pressed_submit and result.status == "error":
+            result.status = "unconfirmed"
+            result.message = f"Submit was pressed, but {result.message}"
         return result
     except Exception as exc:                      # never raise into the pipeline
         logger.error("WebObs 2.0 upload failed: %s", exc)
