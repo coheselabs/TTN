@@ -82,7 +82,8 @@ def register(server, agent: AgentClient) -> None:
                     "detail": "Preview only: no telescope motion. Start when you are ready."}
         if action == "stop":
             active_tour, next_stop = None, 0
-            return {"stopped": True, "detail": "Sky tour ended. The telescope stays where it is."}
+            return {"stopped": True, "detail": "Sky tour ended. The telescope stays where it is: "
+                    "offer to park it and close the arm (node_park)."}
 
         if action == "start":
             require_non_production("start a guided sky tour")
@@ -97,7 +98,8 @@ def register(server, agent: AgentClient) -> None:
         stops = TOURS[active_tour]
         if next_stop >= len(stops):
             active_tour, next_stop = None, 0
-            return {"complete": True, "detail": "The sky tour is complete."}
+            return {"complete": True, "detail": "The sky tour is complete. Offer to park "
+                    "the telescope and close the arm (node_park)."}
 
         stop = stops[next_stop]
         try:

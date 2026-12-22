@@ -2339,12 +2339,17 @@ def _maybe_aavso_submit_locked(result: dict, cfg: dict) -> dict:
 
 
 def _read_exptime_s(fits_path: str) -> Optional[float]:
-    """Best-effort EXPTIME (seconds) from a FITS header, or None."""
+    """Best-effort length (seconds) of one exposure from a FITS header, or None.
+
+    For a stack that is one sub-frame, not the summed EXPTIME: callers use it
+    to take another frame.
+    """
     try:
         from astropy.io import fits as _fits
         with _fits.open(fits_path, memmap=False,
                         ignore_missing_simple=True) as hdul:
-            value = hdul[0].header.get("EXPTIME")
+            header = hdul[0].header
+            value = header.get("SUBEXP", header.get("EXPTIME"))
             return float(value) if value is not None else None
     except Exception:
         return None
@@ -4985,6 +4990,7 @@ def _run_stacking_bg(
                         left = _stack_left_target(start_goto, ref_ra_h, ref_dec,
                                                   nudge_settled)
                     if left is None:
+                        frame_started = time.time()
                         _cam.expose(exposure_s, readout_timeout=60.0,
                                     cancel_check=_cancelled)
                         img = _cam.image_array()
@@ -5043,7 +5049,8 @@ def _run_stacking_bg(
             if is_bayer_camera(_cam) and np.ndim(img) == 2:
                 # Align and co-add luminance: shifting a mosaic mixes colours.
                 img = bayer_luminance(img, camera_number(_cam, "maxadu"))
-            info = stacker.add_frame(img)
+            info = stacker.add_frame(img, started_at=frame_started,
+                                     exposure_s=exposure_s)
             logger.info("Live stacking: frame %d/%d — %s "
                         "(stacked=%d offset=%s rotation=%s°)",
                         i + 1, n_frames, info["reason"], info["frames_stacked"],
@@ -9943,6 +9950,8 @@ _AAVSO_STATUS_MESSAGES = {
     "audit":    "cloud owns submission; node saved audit file only",
     "skipped":  "skipped; see NodeAgent log",
     "error":    "AAVSO submission failed; see NodeAgent log",
+    "unconfirmed": "sent to AAVSO, but not found in its archive yet; "
+                   "check there before sending it again",
 }
 _AAVSO_REASON_PREFIXES = (
     "WebObs 2.0",

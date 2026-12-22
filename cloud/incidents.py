@@ -27,6 +27,7 @@ _ATTRIBUTION_BY_TYPE = {
     "scheduler_error": "system",
     "api_outage": "system",
     "owner_told_live": "system",  # notification bookkeeping, no trust impact
+    "app_outdated": "system",     # likewise
 }
 
 _SEVERITY_WEIGHT = {

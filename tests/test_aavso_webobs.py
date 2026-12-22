@@ -472,3 +472,115 @@ def test_a_refused_password_is_not_sent_again():
     result = W.submit("HEADER\nrow\n", "batch.txt",
                       {"username": "u", "password": "wrong"}, session=session)
     assert result.status == "error" and len(_posts(session)) == 1
+
+
+# ── the real WebObs 2.0 pages (seen 2026-12-21) ────────────────────────────────
+
+_FORM = """<form method="post" enctype="multipart/form-data">
+<input type="hidden" name="csrfmiddlewaretoken" value="tok-9">
+<select name="_obscount"><option value="1">Manual (best for single observations)</option>
+<option value="2">File (best for multiple observations)</option></select>
+<select name="obstype"><option value="1">Visual</option><option value="2">CCD</option></select>
+<label>Magnitude Error</label><input type="number" name="uncertainty">
+<input type="checkbox" name="commentcode" value="B">
+<input type="file" name="obsfile">
+<input type="submit" name="continue" value="Continue">
+<input type="button" name="back" value="Back">
+<input type="submit" name="submit" value="Submit and Return">
+<input type="submit" name="submit" value="Submit"></form>"""
+BLANK = f"<html><title>Submit Data</title>{_FORM}</html>"
+REAL_PREVIEW = f"""<html><script>const e = 'error';</script><h3>Submission Preview</h3>
+<span id="message">Please review your submission below. You may toggle error bounds.</span>
+<div style="display: none">including errors in your data</div>{_FORM}</html>"""
+DOC = ("#TYPE=Extended\n#OBSTYPE=CCD\n#DATE=HJD\n"
+       "SS Cyg,2461395.603849,10.976\nRX And,2461396.581307,11.706\n")
+EXPECTED = [W.Expected("SS Cyg", 2461395.604352, 10.976),
+            W.Expected("RX And", 2461396.579, 11.706)]
+
+
+def _listing(*rows):
+    body = "".join(f"<tr><td></td><td>{n}</td><td>{jd}</td><td>d</td><td>{m}</td></tr>"
+                   for n, jd, m in rows) or "<tr><td>No Observations Found</td></tr>"
+    return FakeResponse(f"<table><tr><th>#</th></tr>{body}</table>")
+
+
+SS, RX = ("SS Cyg", "2461395.6044", "10.976"), ("RX And", "2461396.5790", "11.706")
+
+
+@pytest.fixture(autouse=True)
+def _no_waiting(monkeypatch):
+    monkeypatch.setattr(W.time, "sleep", lambda s: None)
+
+
+def _submit(*pages, **kw):
+    session = FakeSession(pages)
+    return W.submit(DOC, "b.txt", {"session_cookie": "s=1"}, session=session, **kw), session
+
+
+def test_the_preview_at_the_upload_address_is_submitted_like_a_browser():
+    result, session = _submit(FakeResponse(BLANK), FakeResponse(REAL_PREVIEW),
+                              FakeResponse(SUCCESS))
+    assert result.status == "accepted"
+    upload, confirm = _posts(session)
+    assert ("continue", "Continue") in upload[2]
+    assert not any(k in ("submit", "commentcode") for k, _ in upload[2])
+    assert ("_obscount", "2") in upload[2] and ("obstype", "2") in upload[2]
+    assert [v for k, v in confirm[2] if k in ("submit", "continue")] == ["Submit"]
+    assert confirm[3]["obsfile"][:2] == ("", "")
+
+
+def test_a_preview_is_not_called_a_rejection():
+    result = W._classify(FakeResponse(REAL_PREVIEW))
+    assert result.status == "error" and "preview" in result.message
+
+
+def test_a_rejection_carries_aavsos_own_words():
+    page = BLANK.replace("<html>", '<html><ul class="errorlist"><li>Unknown star</li></ul>')
+    result = W._classify(FakeResponse(page))
+    assert result.status == "rejected" and "Unknown star" in result.message
+
+
+def test_a_redrawn_blank_form_is_unconfirmed_not_rejected():
+    result, _ = _submit(FakeResponse(BLANK), FakeResponse(REAL_PREVIEW), FakeResponse(BLANK))
+    assert result.status == "unconfirmed"
+
+
+def test_the_archive_decides_what_was_delivered():
+    result, _ = _submit(FakeResponse(BLANK), _listing(), _listing(),
+                        FakeResponse(REAL_PREVIEW), FakeResponse(BLANK),
+                        _listing(SS), _listing(RX), expected=EXPECTED)
+    assert (result.status, result.accepted, result.delivered) == ("accepted", 2, [True, True])
+
+
+def test_observations_already_there_are_not_sent_again():
+    result, session = _submit(FakeResponse(BLANK), _listing(SS), _listing(RX),
+                              expected=EXPECTED)
+    assert result.status == "accepted" and not _posts(session)
+
+    result, session = _submit(FakeResponse(BLANK), _listing(SS), _listing(),
+                              FakeResponse(REAL_PREVIEW), FakeResponse(BLANK),
+                              _listing(SS), _listing(RX), expected=EXPECTED)
+    sent = _posts(session)[0][3]["obsfile"][1]
+    assert "RX And" in sent and "SS Cyg" not in sent
+    assert result.delivered == [True, True]
+
+
+def test_nothing_new_in_the_archive_is_unconfirmed():
+    checks = [_listing(SS), _listing()] * W._VERIFY_ATTEMPTS
+    result, _ = _submit(FakeResponse(BLANK), _listing(SS), _listing(),
+                        FakeResponse(REAL_PREVIEW), FakeResponse(BLANK), *checks,
+                        expected=EXPECTED)
+    assert result.status == "unconfirmed" and result.delivered == [True, False]
+
+
+def test_nothing_is_sent_when_the_archive_cannot_be_read():
+    check = FakeResponse("Human Verification", status_code=405)
+    check.headers = {"x-amzn-waf-action": "captcha"}
+    result, session = _submit(FakeResponse(BLANK), check, expected=EXPECTED)
+    assert result.status == "error" and not _posts(session)
+
+
+def test_a_different_magnitude_or_time_is_another_observation():
+    session = FakeSession([_listing(("SS Cyg", "2461395.6044", "10.990"),
+                                    ("SS Cyg", "2461395.6100", "10.976"))])
+    assert W._in_archive(session, SUBMIT, EXPECTED[:1], 5) == [False]

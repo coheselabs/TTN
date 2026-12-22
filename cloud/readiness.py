@@ -26,6 +26,8 @@ logger = logging.getLogger("cloud.readiness")
 LEAD_S = 45 * 60
 #: A heartbeat older than this means the computer or agent is not running.
 STALE_HEARTBEAT_S = 15 * 60
+#: How often to repeat the request to replace an app that cannot update itself.
+OUTDATED_REPEAT = timedelta(days=7)
 #: Matches the node's default dawn/dusk threshold (sun below -18°).
 DEFAULT_THRESHOLD_DEG = -18.0
 
@@ -50,6 +52,13 @@ _PROBLEMS = {
         "Your telescope's computer is almost out of space",
         "There isn't enough free disk space to save tonight's images. Free up "
         "a few gigabytes (emptying the Trash often does it)."),
+    "app_outdated": (
+        "Your Telescope Net app needs a one-time update",
+        "The Telescope Net app on your telescope's computer is an old version "
+        "that can't update itself, and it can stop your telescope from "
+        "observing. Download the newest version from the Telescope Net website "
+        "and install it over the old one; your settings are kept. After that it "
+        "updates by itself."),
     # Mid-night, from the node's own incident reports.
     "telescope_unreachable": (
         "Your Seestar dropped off the network",
@@ -117,6 +126,38 @@ def diagnose(node: dict, conditions: dict, now: datetime) -> list[str]:
     return problems
 
 
+def app_outdated(conditions: dict) -> bool:
+    """The app predates self-update, so only its owner can replace it.
+
+    Reporting a version and self-update arrived in the same release.
+    """
+    return bool(conditions) and not conditions.get("agent_version")
+
+
+def _told_outdated_recently(node_id: str, now: datetime) -> bool:
+    since = (now - OUTDATED_REPEAT).isoformat()
+    return bool(db.query_one(
+        "SELECT 1 AS x FROM reliability_incidents WHERE node_id = %s"
+        " AND incident_type = 'app_outdated' AND occurred_at >= %s LIMIT 1",
+        (node_id, since)))
+
+
+def _tell_outdated(node: dict, conditions: dict, night: str, now: datetime,
+                   config: dict | None) -> bool:
+    """Ask the owner of a stranded old build to install the new one, weekly."""
+    from cloud import incidents, ops_alerts
+
+    nid = node["node_id"]
+    if not app_outdated(conditions) or _told_outdated_recently(nid, now):
+        return False
+    incidents.log(nid, "app_outdated", severity="info", detail={"night": night},
+                  idempotency_key=f"app_outdated:{night}")
+    n_members = _notify_owners(nid, night, "app_outdated")
+    ops_alerts.send(f"🟡 {nid} runs an app too old to update itself; "
+                    f"told {n_members} owner(s).", config)
+    return True
+
+
 def _notify_owners(node_id: str, night: str, problem: str) -> int:
     from cloud import mailer
 
@@ -165,6 +206,8 @@ def check(config: dict | None = None, now: datetime | None = None) -> int:
             if night in registry.opted_out_nights(nid, node, window_days=2):
                 continue
             problems = diagnose(node, conditions, now)
+            if problems != ["computer_offline"]:
+                _tell_outdated(node, conditions, night, now, config)
             if not problems:
                 continue
             key = f"readiness:{night}"

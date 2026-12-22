@@ -163,6 +163,12 @@ def _plan(config: dict, nodes: list, save: bool = True,
         if debt_item is not None:
             items.append(debt_item)
             items.sort(key=lambda item: item.starts_at_utc or item.startTime)
+        try:
+            from cloud import first_light
+            items = first_light.add_to_plan(ctx, node_by_id[nid], items, config,
+                                            save=save)
+        except Exception as exc:
+            logger.warning("First-light star skipped for %s: %s", nid, exc)
         contingencies = perform.contingency_ladder(
             ctx, opps_by_node.get(nid, []), final_state, cells_by_target, ch,
             top_k=ladder_k)

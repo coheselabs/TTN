@@ -25,7 +25,7 @@ def _fake_stacker():
     st.snr_gain.return_value = 0.0
     st.filter_name = None
 
-    def add_frame(_img):
+    def add_frame(_img, **_timing):
         st.frames_stacked += 1
         st.frames_total += 1
         return {"reason": "stacked", "frames_stacked": st.frames_stacked,
