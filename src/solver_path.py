@@ -3,6 +3,8 @@ photometry pipeline need it: one resolver, so a "solver found" report always
 means the solver call can actually launch it."""
 from __future__ import annotations
 
+import logging
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -15,6 +17,28 @@ SOLVER_DIRS = (
 )
 
 
+logger = logging.getLogger(__name__)
+
+
+def _in_pyinstaller_build_cache(path: Path) -> bool:
+    """True for a file under .../pyinstaller/bincache*/... (PyInstaller's cache
+    of binaries it processed while building; a leftover there is not an install)."""
+    parts = path.parts
+    return any(parts[i] == "pyinstaller" and parts[i + 1].startswith("bincache")
+               for i in range(len(parts) - 1))
+
+
+def _bundled_solver(name: str) -> Optional[str]:
+    """The runnable solver of this name shipped inside the frozen app, if any."""
+    meipass = getattr(sys, "_MEIPASS", None)
+    if not meipass or Path(name).name != name:
+        return None
+    candidate = Path(meipass) / name
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return str(candidate)
+    return None
+
+
 def resolve_solver(solver: str) -> Optional[str]:
     """Return a runnable path for ``solver``, or None if it cannot be found.
 
@@ -24,8 +48,21 @@ def resolve_solver(solver: str) -> Optional[str]:
     """
     if not solver:
         return None
+    solver = str(solver)
     explicit = Path(solver).expanduser()
     if explicit.is_file():
+        # A config saved with the full path of a build-cache leftover keeps
+        # launching that file across updates, even though the app ships its
+        # own solver. Prefer the bundled copy; any other explicit path wins.
+        if _in_pyinstaller_build_cache(explicit):
+            bundled = _bundled_solver(explicit.name)
+            if bundled and Path(bundled).resolve() != explicit.resolve():
+                logger.warning(
+                    "Configured solver %s is inside a PyInstaller build cache; "
+                    "using the bundled solver %s instead",
+                    explicit, bundled,
+                )
+                return bundled
         return str(explicit)
     found = shutil.which(solver)
     if found:

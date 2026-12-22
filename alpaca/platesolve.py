@@ -63,6 +63,17 @@ class SlewNotStarted(CenteringError):
 def resolve_solver_path(solver: str, configured_path: str) -> str:
     """Resolve a configured solver executable or fail with an actionable error."""
     configured = os.path.expanduser(str(configured_path or "").strip())
+    # Same rule as photometry and commissioning (src/solver_path.py): a saved
+    # path into a PyInstaller build cache yields to the bundled solver.
+    if configured and os.path.isfile(configured):
+        try:
+            from src.solver_path import resolve_solver
+        except ImportError:  # mixed builds: keep the plain lookup
+            resolve_solver = None
+        if resolve_solver is not None:
+            shared = resolve_solver(configured)
+            if shared and os.path.abspath(shared) != os.path.abspath(configured):
+                configured = shared
     resolved = shutil.which(configured) if configured else None
     if resolved and os.path.isfile(resolved) and os.access(resolved, os.X_OK):
         return os.path.abspath(resolved)
