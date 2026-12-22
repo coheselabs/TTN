@@ -2434,7 +2434,7 @@ def _invoke_astap(fits_path: str, ra_deg: float, dec_deg: float,
             cmd, capture_output=True, text=True, timeout=90
         )
         if result.returncode == 0:
-            logger.info("ASTAP plate solve succeeded")
+            logger.info("ASTAP plate solve succeeded (solver: %s)", cmd[0])
             return AstapResult(True), False
         else:
             output = (result.stderr or result.stdout or "").strip()
