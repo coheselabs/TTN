@@ -9155,6 +9155,16 @@ def api_expose():
             last_error = str(exc)
             logger.error("Exposure failed: %s", exc)
         finally:
+            # Advisory, before the result is marked done and outside
+            # _state_lock: say when the saved picture shows no real stars, so
+            # the exposure result itself tells the caller.
+            _blank_pic = None
+            if fits_written:
+                try:
+                    from src.photometry import blank_picture_check
+                    _blank_pic = blank_picture_check(fits_written[-1])
+                except Exception:
+                    _blank_pic = None
             with _state_lock:
                 # If a later request already reclaimed the lock as stale
                 # (issue #95), this thread no longer owns the "exposing"
@@ -9192,6 +9202,10 @@ def api_expose():
                         "elapsed_s": round(time.time() - _started, 1),
                         "frame": _prev_le.get("frame"), "count": count,
                         "duration": duration}
+                    if _blank_pic:
+                        _state["camera"]["last_exposure"].update(
+                            picture_warning=_blank_pic["message"],
+                            real_stars=_blank_pic["real_stars"])
             # Issue #133/#127: release Seestar firmware capture-active so the
             # next StartExposure within ~5s succeeds without manual abort.
             try:
