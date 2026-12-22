@@ -18,6 +18,12 @@ from ..guard import (GuardError, require_confirmation, require_non_production,
 from ..redact import redact
 
 
+#: Longest node_expose waits for a FITS before handing back the request_id.
+#: 50 one-second frames with their readout budgets added up to 18 minutes of
+#: silent waiting (issue #367).
+EXPOSE_WAIT_MAX_S = 120.0
+
+
 def _read_last_exposure(agent: AgentClient) -> dict | None:
     """camera.last_exposure from node status, or None if the read failed."""
     try:
@@ -42,6 +48,16 @@ def _pending_exposure(req: str, last: dict) -> dict:
     if last.get("retry_reason"):
         out["retry_reason"] = last["retry_reason"]
     return out
+
+
+#: Returned by the tools that mark the end of a run (issue #370): not every
+#: client shows the model the server's instructions.
+PUT_AWAY_REMINDER = (
+    "If the session is over and the telescope is not parked, offer to park it "
+    "and close the arm (node_park), or do it if they asked to leave it safe. "
+    "Not while a schedule or imaging program is running or waiting, or someone "
+    "else holds the control lock."
+)
 
 
 def register(server, agent: AgentClient) -> None:
@@ -109,14 +125,21 @@ def register(server, agent: AgentClient) -> None:
         """Release the control lock when your run is done, so another agent
         can drive.
 
+        Before your last release, offer to park the telescope and close its
+        arm (node_park) if nothing else is meant to run.
+
         ``force=true`` breaks a lock that someone else holds. Only do that when
         the person at the telescope asks for it, and pass confirm=true; it can
         ruin the other agent's run.
         """
         if force:
             require_confirmation(confirm, "break another client's control lock")
-        return agent.post("/api/control/release",
-                          {"force": bool(force), "reason": reason})
+        result = agent.post("/api/control/release",
+                            {"force": bool(force), "reason": reason})
+        # A forced release takes over from someone else: not our session end.
+        if force or not isinstance(result, dict):
+            return result
+        return {**result, "before_you_finish": PUT_AWAY_REMINDER}
 
     @server.tool(annotations=READ_ONLY)
     def node_logs(lines: int = 200) -> dict:
@@ -472,6 +495,9 @@ def register(server, agent: AgentClient) -> None:
         mask and sun-avoidance exist to stop a slew that would damage the
         instrument or the observer's eyes.
 
+        It leaves the arm open and the mount tracking. When the session ends,
+        even in failure, offer to park (node_park) without being asked.
+
         accept_damage_risk overrides the sun/twilight safety stop and the
         horizon mask for this one slew. Leave it false by default. Set it only
         after a slew was refused, you have told the owner why, and that
@@ -551,6 +577,9 @@ def register(server, agent: AgentClient) -> None:
     ) -> dict:
         """Take an exposure with the node's camera.
 
+        Exposing does not park afterwards. Once the person's observing is done
+        or has failed, offer to park and close the arm (node_park).
+
         Optional ``target_name`` / ``auid`` writes a real OBJECT (not
         ``Manual RA …``) so photometry/VSP can resolve comparison stars (#89).
 
@@ -574,8 +603,9 @@ def register(server, agent: AgentClient) -> None:
             body["target_name"] = tn
         elif au:
             body["auid"] = au
-        started = agent.post("/api/camera/expose", body,
-                             timeout=max(60.0, seconds * count + 30.0))
+        # The node replies as soon as the capture thread starts, so this does
+        # not grow with the exposure (issue #367).
+        started = agent.post("/api/camera/expose", body, timeout=60.0)
         req = started.get("request_id") if isinstance(started, dict) else None
         if not req or seconds * count > 60:
             if req:
@@ -590,7 +620,8 @@ def register(server, agent: AgentClient) -> None:
             readout = float(started.get("readout_timeout") or 45.0)
         except (TypeError, ValueError):
             readout = 45.0
-        deadline = time.monotonic() + (seconds + readout) * max(1, int(count)) + 60
+        deadline = time.monotonic() + min(
+            (seconds + readout) * max(1, int(count)) + 60, EXPOSE_WAIT_MAX_S)
         last: dict = {}
         while time.monotonic() < deadline:
             time.sleep(1.0)
@@ -831,6 +862,10 @@ def register(server, agent: AgentClient) -> None:
         The abort holds: cloud plans and cloud interrupts will not start again
         until node_schedule_run or node_schedule_resync, a re-arm after a
         stand-down, a fresh tonight accept, or local noon. Queued interrupts
-        are dropped. node_schedule_status shows ``abort_latched``.
+        are dropped. node_schedule_status shows ``abort_latched``. If the
+        person is stopping for the night, offer to park and close the arm.
         """
-        return agent.delete("/api/schedule/abort")
+        result = agent.delete("/api/schedule/abort")
+        if not isinstance(result, dict):
+            return result
+        return {**result, "before_you_finish": PUT_AWAY_REMINDER}

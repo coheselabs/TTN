@@ -23,6 +23,7 @@ import mcp.types as types
 from mcp.server import MCPServer
 
 from .client import CloudClient
+from .deadline import BoundedMCPServer
 from .guard import environment
 from .tools import admin, integrity, member, network, tonight
 
@@ -59,7 +60,7 @@ Two things to be careful about:
 
 def build_server(client: CloudClient | None = None) -> MCPServer:
     client = client or CloudClient()
-    server = MCPServer(
+    server = BoundedMCPServer(
         name="telescope-net",
         title="The Telescope Net",
         instructions=INSTRUCTIONS,
