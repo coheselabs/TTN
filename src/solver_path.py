@@ -6,6 +6,7 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+import threading
 import sys
 from pathlib import Path
 from typing import Optional
@@ -18,6 +19,11 @@ SOLVER_DIRS = (
 
 
 logger = logging.getLogger(__name__)
+
+# Commissioning re-checks the solver every 10 s, so the build-cache warning is
+# logged once per process for each (configured, bundled) pair.
+_warned_cache_paths: set = set()
+_warned_lock = threading.Lock()
 
 
 def _in_pyinstaller_build_cache(path: Path) -> bool:
@@ -57,11 +63,16 @@ def resolve_solver(solver: str) -> Optional[str]:
         if _in_pyinstaller_build_cache(explicit):
             bundled = _bundled_solver(explicit.name)
             if bundled and Path(bundled).resolve() != explicit.resolve():
-                logger.warning(
-                    "Configured solver %s is inside a PyInstaller build cache; "
-                    "using the bundled solver %s instead",
-                    explicit, bundled,
-                )
+                pair = (str(explicit), bundled)
+                with _warned_lock:
+                    first_time = pair not in _warned_cache_paths
+                    _warned_cache_paths.add(pair)
+                if first_time:
+                    logger.warning(
+                        "Configured solver %s is inside a PyInstaller build cache; "
+                        "using the bundled solver %s instead",
+                        explicit, bundled,
+                    )
                 return bundled
         return str(explicit)
     found = shutil.which(solver)
