@@ -57,7 +57,8 @@ def test_an_untimed_stack_says_so_instead_of_inventing_a_time(tmp_path):
     stacker.write_fits(str(tmp_path), "s.fits")
     header = dict(fits.getheader(tmp_path / "s.fits"))
     assert "DATE-OBS" not in header and "DATE-AVG" not in header
-    assert _compute_bjd_ex(header, 10.0, 10.0, {})[1]["time_ref"] == "system_clock"
+    # No clock fallback either: the observation time is reported as unknown.
+    assert _compute_bjd_ex(header, 10.0, 10.0, {})[1]["time_ref"] == "coadd_timing_unavailable"
 
 
 def test_reset_forgets_the_old_times():

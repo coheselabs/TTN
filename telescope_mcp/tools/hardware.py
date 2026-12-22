@@ -267,6 +267,18 @@ def register(server, agent: AgentClient) -> None:
         return agent.post("/api/aavso/submit", body, timeout=120.0)
 
     @server.tool(annotations=READ_ONLY)
+    def node_aavso_signin_check() -> dict:
+        """Check whether this node's AAVSO sign-in is working.
+
+        Use this when someone asks "is my AAVSO sign-in working?", "can I
+        submit to AAVSO?", or why an AAVSO upload failed. Read-only: it signs
+        in to AAVSO WebObs and looks for the upload page, and never uploads or
+        submits anything. sign_in_working is true when the sign-in works; if
+        not, message says why, in the same words a failed submission gives.
+        """
+        return agent.get("/api/aavso/check", timeout=120.0)
+
+    @server.tool(annotations=READ_ONLY)
     def node_config() -> dict:
         """This node's parsed config.yaml.
 

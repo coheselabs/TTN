@@ -3364,6 +3364,9 @@ def _compute_bjd_ex(header: dict, ra_deg: float, dec_deg: float,
     # A stack carries the mean of its frames' mid-points: the gaps between
     # frames make half the summed exposure the wrong offset from its start.
     stack_mid = header.get("DATE-AVG") if header.get("STACKN") else None
+    # A stack without DATE-AVG comes from a build that stamped the export
+    # clock in DATE-OBS (issue #366), or had no frame timing at all.
+    untimed_stack = bool(header.get("STACKN")) and not stack_mid
     date_obs = stack_mid or header.get("DATE-OBS", "")
     t = None
     if date_obs:
@@ -3396,6 +3399,14 @@ def _compute_bjd_ex(header: dict, ra_deg: float, dec_deg: float,
         "barycentric": True,
         "hjd_utc":     None,
     }
+
+    if untimed_stack:
+        prov["time_ref"] = "coadd_timing_unavailable"
+        prov["time_problem"] = (
+            "stack has no DATE-AVG, so its DATE-OBS is missing or is the export "
+            "time and the observation time is unknown (issue #366)")
+        prov["hjd_utc"] = None
+        return 0.0, prov
 
     if t is None:
         if date_obs:
