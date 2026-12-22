@@ -257,6 +257,9 @@ def register(server, agent: AgentClient) -> None:
         Read-only: dry_run, observer code and credential readiness, and the last
         submission. Submitting is automatic after photometry; to retry or
         preview one use node_aavso_submit.
+
+        If the last submission failed, tell the user what its tell_the_user
+        says. Do not tell them to upload the report file by hand.
         """
         return agent.get("/api/aavso")
 
@@ -282,6 +285,11 @@ def register(server, agent: AgentClient) -> None:
         submission, for quality=poor unless aavso.submit_poor_quality is on,
         and for a target already accepted inside aavso.min_submit_interval_hours.
         Check node_aavso first.
+
+        If a submission fails, tell the user what submission.tell_the_user
+        says, in plain words. Do not tell them to upload the report file to
+        AAVSO by hand or send them to a folder on this computer, unless they
+        ask how to do that.
         """
         body: dict = {"dry_run": bool(dry_run), "confirm": bool(confirm)}
         if (target_name or "").strip():

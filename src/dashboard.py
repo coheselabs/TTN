@@ -9908,6 +9908,16 @@ def api_aavso():
     """
     with _state_lock:
         snap = dict(_state["aavso"])
+    last = snap.get("last_submission")
+    if last:
+        advice = _aavso_user_advice(last.get("status"), last.get("message"))
+        if advice:
+            # No file paths for a failure: they invite "upload it by hand
+            # from this folder" (#369).
+            snap["last_submission"] = {
+                k: v for k, v in last.items()
+                if k not in ("file_path", "response_path", "record_path")
+            } | {"tell_the_user": advice}
     try:
         snap.update(_aavso_preflight(_load_config(), cloud_connected=_cloud is not None))
     except Exception as exc:
@@ -9935,7 +9945,7 @@ def _aavso_candidate_summary(m: dict) -> dict:
 
 _AAVSO_STATUS_MESSAGES = {
     "accepted": "accepted by AAVSO WebObs",
-    "rejected": "rejected by AAVSO WebObs; see the response file in the audit directory",
+    "rejected": "rejected by AAVSO WebObs",
     "dry_run":  "dry_run: file saved, no POST",
     "audit":    "cloud owns submission; node saved audit file only",
     "skipped":  "skipped; see NodeAgent log",
@@ -9983,6 +9993,46 @@ _AAVSO_SKIP_MESSAGES = (
 )
 
 
+def _aavso_user_advice(status: str, raw: str) -> Optional[str]:
+    """What to tell a beginner when a measurement did not reach AAVSO (#369).
+
+    Plain words for why, and what they can do. Returns None when nothing went
+    wrong. Never built from *raw*, which can carry exception text.
+    """
+    raw = " ".join(str(raw or "").split()).lower()
+    saved = "The measurement is saved on this computer. "
+    if status == "rejected":
+        return ("AAVSO did not accept this measurement. " + saved +
+                "Sending it again unchanged is unlikely to help; you can report "
+                "this to the Telescope Net team.")
+    if status == "skipped" and raw.startswith("credentials not configured"):
+        return ("The measurement was not sent because no AAVSO sign-in is set "
+                "up on this telescope's computer. " + saved +
+                "An AAVSO sign-in has to be set up before it can be sent.")
+    unsure = ("AAVSO did not confirm the measurement, so it may or may not "
+              "have arrived. " + saved + "Check your observations on the "
+              "AAVSO website, or ask the Telescope Net team, before sending "
+              "it again.")
+    if status == "unconfirmed":
+        return unsure
+    if status != "error":
+        return None
+    if raw.startswith("observer_code not configured"):
+        return ("The measurement was not sent because no AAVSO observer code is "
+                "set. Once your observer code is added, it can be sent.")
+    if any(s in raw for s in ("sign-in did not complete", "not signed in",
+                              "session expired")):
+        return ("The telescope's computer could not sign in to AAVSO, so the "
+                "measurement was not sent. " + saved + "There is nothing you "
+                "need to do tonight. Trying again may not work until the AAVSO "
+                "sign-in is fixed; you can report this to the Telescope Net team.")
+    if "upload timed out" in raw or "confirm timed out" in raw or (
+            raw.startswith("unrecognised webobs")):
+        return unsure
+    return ("The measurement could not be sent to AAVSO. " + saved +
+            "You can ask me to try again later tonight.")
+
+
 def _aavso_public_result(sub: dict, audit_dir: str = "") -> dict:
     """What an API caller sees of a submit() result.
 
@@ -10003,7 +10053,9 @@ def _aavso_public_result(sub: dict, audit_dir: str = "") -> dict:
         reason = _aavso_safe_reason(raw)
         if reason:
             message = f"{message}: {reason}"
+    advice = _aavso_user_advice(status, raw)
     return {
+        **({"tell_the_user": advice} if advice else {}),
         "status": status,
         "accepted": 1 if status == "accepted" else 0,
         "rejected": 1 if status == "rejected" else 0,
