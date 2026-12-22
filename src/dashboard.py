@@ -9934,6 +9934,34 @@ _AAVSO_STATUS_MESSAGES = {
     "skipped":  "skipped; see NodeAgent log",
     "error":    "AAVSO submission failed; see NodeAgent log",
 }
+_AAVSO_REASON_PREFIXES = (
+    "WebObs 2.0",
+    "not signed in to WebObs 2.0",
+    "could not find the WebObs 2.0 upload form",
+    "unrecognised WebObs 2.0 response",
+    "connection error",
+    "upload failed",
+    "observer_code not configured",
+    "credentials not configured",
+)
+
+
+def _aavso_safe_reason(raw: str) -> str:
+    """The node's own reason for a failed submission, if it is safe to repeat.
+
+    Only messages the node writes itself are passed on. Exception text from
+    the network or filesystem ("connection error: ...", "upload failed: ...")
+    is cut back to its fixed prefix, and anything unrecognised is dropped.
+    """
+    raw = " ".join(str(raw or "").split())
+    if not raw.startswith(_AAVSO_REASON_PREFIXES):
+        return ""
+    for prefix in ("connection error", "upload failed"):
+        if raw.startswith(prefix):
+            return prefix
+    return raw[:400]
+
+
 _AAVSO_SKIP_MESSAGES = (
     ("quality=poor", "quality=poor, submission skipped"),
     ("duplicate suppressed",
@@ -9953,12 +9981,16 @@ def _aavso_public_result(sub: dict, audit_dir: str = "") -> dict:
     raw_status = str(sub.get("status") or "error")
     status = raw_status if raw_status in _AAVSO_STATUS_MESSAGES else "error"
     message = _AAVSO_STATUS_MESSAGES[status]
+    raw = str(sub.get("message") or "")
     if status == "skipped":
-        raw = str(sub.get("message") or "")
         for prefix, text in _AAVSO_SKIP_MESSAGES:
             if raw.startswith(prefix):
                 message = text
                 break
+    elif status in ("error", "rejected"):
+        reason = _aavso_safe_reason(raw)
+        if reason:
+            message = f"{message}: {reason}"
     return {
         "status": status,
         "accepted": 1 if status == "accepted" else 0,

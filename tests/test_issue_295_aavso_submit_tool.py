@@ -51,7 +51,7 @@ class _Base(unittest.TestCase):
         self.td = tempfile.TemporaryDirectory()
         self.cfg = {
             "aavso": {
-                "observer_code": "smza", "username": "u", "password": "p",
+                "observer_code": "egba", "username": "u", "password": "p",
                 "dry_run": False, "submit_from_node": True,
                 "audit_dir": str(Path(self.td.name) / "aavso"),
             },
