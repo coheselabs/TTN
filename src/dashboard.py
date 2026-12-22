@@ -9952,6 +9952,7 @@ _AAVSO_REASON_PREFIXES = (
     "upload failed",
     "observer_code not configured",
     "credentials not configured",
+    "observation time unknown",
 )
 
 
@@ -9977,6 +9978,8 @@ _AAVSO_SKIP_MESSAGES = (
      "duplicate suppressed: this target was already submitted within "
      "aavso.min_submit_interval_hours"),
     ("credentials not configured", "credentials not configured"),
+    ("observation time unknown", "observation time unknown: this stack has no "
+     "accepted-frame timing, so nothing was submitted; a new observation is needed"),
 )
 
 
@@ -10041,6 +10044,34 @@ def _pick_aavso_measurement(recent: list, target: str, bjd: Optional[float]) -> 
                 continue
         return m
     return None
+
+
+@app.route("/api/aavso/check", methods=["GET"])
+def api_aavso_check():
+    """Is the node's AAVSO sign-in working? Read-only; never uploads.
+
+    Signs in to WebObs 2.0 (at most one password attempt) and looks for the
+    upload form. Returns the same plain reason a failed submission reports.
+    """
+    cfg = _load_config()
+    aavso_cfg = dict(cfg.get("aavso") or {})
+    observer_code = str(aavso_cfg.get("observer_code") or "").upper().strip()
+    from src import aavso_webobs
+    result = aavso_webobs.check_access(aavso_cfg)
+    ready = result.status == "ready"
+    if ready:
+        message = "AAVSO sign-in works: signed in to WebObs 2.0 and found the upload form"
+    else:
+        reason = _aavso_safe_reason(result.message) or "sign-in check failed"
+        message = f"AAVSO sign-in is not working: {reason}"
+    return jsonify({
+        "ok": ready,
+        "sign_in_working": ready,
+        "observer_code": observer_code or None,
+        "http_status": result.http_status,
+        "message": message,
+        "uploaded": False,
+    })
 
 
 @app.route("/api/aavso/submit", methods=["POST"])

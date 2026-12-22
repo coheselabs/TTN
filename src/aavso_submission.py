@@ -200,6 +200,23 @@ def submit(measurement: dict, config: dict) -> dict:
                              "submission skipped",
         }
 
+    time_ref = ((measurement.get("provenance") or {}).get("time") or {}).get("time_ref")
+    if time_ref == "coadd_timing_unavailable":
+        logger.warning("AAVSO submission refused: %s has no stack timing (#366)",
+                       measurement.get("fits_file"))
+        return {
+            "status":        "skipped",
+            "accepted":      0,
+            "rejected":      0,
+            "file_path":     None,
+            "response_path": None,
+            "record_path":   None,
+            "message":       "observation time unknown: this stack has no "
+                              "DATE-AVG, so its DATE-OBS is missing or is the "
+                              "export time; nothing was submitted, and a new "
+                              "observation with the fixed node is needed",
+        }
+
     if not observer_code:
         logger.error("aavso.observer_code not set in config — cannot submit")
         return _error_result("observer_code not configured")
