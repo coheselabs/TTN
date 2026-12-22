@@ -100,6 +100,20 @@ class InstructionsTest(unittest.TestCase):
         server = build_server(MagicMock(spec=AgentClient), MagicMock(spec=CloudClient))
         self.assertIn("network", (server.instructions or "").lower())
 
+    def test_stopped_banner_is_checked_before_anything_is_stopped(self):
+        """Issue #368: the app's stale banner was read as a crash."""
+        for with_cloud in (True, False):
+            server = build_server(MagicMock(spec=AgentClient),
+                                  MagicMock(spec=CloudClient),
+                                  with_cloud=with_cloud)
+            text = " ".join((server.instructions or "").split())
+            self.assertIn('"stopped running"', text)
+            self.assertIn("Check `node_status`", text)
+            self.assertIn("Never stop, abort or restart anything", text)
+            tools = {t.name: t for t in server._tool_manager.list_tools()}
+            self.assertIn("stopped running", tools["node_status"].description)
+            self.assertIn("node_schedule_status", tools)
+
 
 class ConnectTelescopeTest(unittest.TestCase):
     """The standalone connect: discover, connect, verify. No credentials."""
