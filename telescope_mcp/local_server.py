@@ -38,6 +38,18 @@ from .node_server import NodeMCPServer
 from .tools import (admin, hardware, images, integrity, member, network,
                     setup, sky_tour, star_catalog, tonight)
 
+#: Issue #368: a stale "stopped running" banner was read as a crash and a
+#: healthy run was stopped. The banner is the app's to clear, not ours.
+STOPPED_BANNER = """
+If the app or the person says this server "stopped running" or "disconnected":
+that notice comes from the app, and it may still be up after the connection is
+back. A tool that answers means this server is running now. Check `node_status`
+and `node_schedule_status` before calling it a crash. Never stop, abort or
+restart anything because of the notice: runs belong to the node software, a
+separate program, so losing this connection does not by itself stop them. If no
+tool answers, ask them to quit the app completely and open it again.
+"""
+
 STANDALONE_INSTRUCTIONS = """\
 Tools for the telescope attached to this computer.
 
@@ -147,7 +159,8 @@ def build_server(agent: AgentClient | None = None,
     server = NodeMCPServer(
         name="telescope-node",
         title="Telescope Net (this telescope)" if with_cloud else "My Telescope",
-        instructions=INSTRUCTIONS if with_cloud else STANDALONE_INSTRUCTIONS,
+        instructions=(INSTRUCTIONS if with_cloud
+                      else STANDALONE_INSTRUCTIONS) + STOPPED_BANNER,
         version="0.1.0",
     )
     hardware.register(server, agent)

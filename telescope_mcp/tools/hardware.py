@@ -74,6 +74,10 @@ def register(server, agent: AgentClient) -> None:
         Also the running agent's version, build, app bundle, executable path
         and data directory, so you can tell which build is live after an
         update. Compare version with latest_version.
+
+        If the app says this server "stopped running", call this before
+        treating it as a crash: an answer means the server is running now, and
+        the notice alone is never a reason to stop a run.
         """
         return agent.get("/api/status")
 
