@@ -95,6 +95,9 @@ scheduler:
   min_score: 0.25
   max_targets_per_night: 12
   contingency_ladder_size: 10
+  # A telescope with no reportable measurement yet gets one easy variable
+  # star at the start of its night (cloud/first_light.py).
+  first_light: true
   topup_items_per_tick: 3
   sun_altitude_limit: -12
   chorus_params:
@@ -115,8 +118,14 @@ aavso:
   # Never send anything observed before this (2026-12-17 00:00 UTC). The June
   # test nights are held back by the operator's choice.
   observed_after_jd: 2461391.5
-  batch_interval_minutes: 360
+  # How often to look for something to send. A failed batch is retried after
+  # retry_after_failure_hours, not at this rate.
+  batch_interval_minutes: 30
+  retry_after_failure_hours: 6
   single_node_holdback_hours: 6
+  # Until a telescope has something in the archive. Longer than the 43 minutes
+  # in which another telescope's measurement can still contradict it.
+  first_observation_holdback_hours: 1
   audit_dir: /data/aavso_batches
 
 storage:

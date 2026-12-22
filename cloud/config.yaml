@@ -119,6 +119,9 @@ scheduler:
   # local gap/failure/end-of-plan fill) and how many items a reflow top-up
   # sends a work-starved node per tick.
   contingency_ladder_size: 10
+  # A telescope with no reportable measurement yet gets one easy variable
+  # star at the start of its night (cloud/first_light.py).
+  first_light: true
   topup_items_per_tick: 3
   sun_altitude_limit: -12  # nautical darkness
   coordination:            # seed only — auto-tuned live values live in the DB

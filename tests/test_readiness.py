@@ -93,7 +93,8 @@ class CheckTest(unittest.TestCase):
             "longitude": LON, "utc_offset_hours": -5, "status": "active",
             "last_heartbeat": (self.now - timedelta(minutes=1)).isoformat(),
             "last_conditions": json.dumps({"telescope_connected": False,
-                                           "auto_run_plans": True}),
+                                           "auto_run_plans": True,
+                                           "agent_version": "1.0.231"}),
         }
         self.members = [{"user_id": "u1", "email": "pat@example.com",
                          "notification_email": 1}]
@@ -130,6 +131,21 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(n2, 0)
         mail2.assert_not_called()
 
+    def test_stranded_old_app_is_mentioned_once_a_week(self):
+        self.node["last_conditions"] = json.dumps({"telescope_connected": True})
+        fake = _Db(self.node, self.members)
+        _, logged, mail, _ = self.run_check(fake)
+        self.assertEqual([k for _, k, _ in logged], ["app_outdated"])
+        self.assertIn("update", mail.call_args.args[1])
+        with patch.object(readiness, "_told_outdated_recently", return_value=True):
+            _, logged, mail, _ = self.run_check(fake)
+        self.assertEqual(logged, [])
+        mail.assert_not_called()
+
+    def test_a_current_or_silent_app_is_not_called_outdated(self):
+        self.assertFalse(readiness.app_outdated({"agent_version": "1.0.231"}))
+        self.assertFalse(readiness.app_outdated({}))
+
     def test_ended_vacation_with_stale_status_is_still_checked(self):
         self.node.update(status="vacation", vacation_from="2020-01-01",
                          vacation_until="2020-02-01")
@@ -152,7 +168,8 @@ class CheckTest(unittest.TestCase):
 
     def test_ready_node_is_quiet(self):
         self.node["last_conditions"] = json.dumps({"telescope_connected": True,
-                                                   "auto_run_plans": True})
+                                                   "auto_run_plans": True,
+                                                   "agent_version": "1.0.231"})
         n, _, mail, ops = self.run_check(_Db(self.node, self.members))
         self.assertEqual(n, 0)
         mail.assert_not_called()

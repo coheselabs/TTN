@@ -109,6 +109,40 @@ def _rejection(stage: str, reason_code: str, message: str,
     }
 
 
+def _lost_north(header: dict, ra_deg: float, dec_deg: float,
+                solved_center: dict, config: dict) -> Optional[float]:
+    """Degrees of azimuth the mount is wrong by, when azimuth is all that is wrong.
+
+    An alt-az mount that has lost north still gets the height right. It then
+    follows the target at the wrong bearing, so the field it really sees slides
+    across the sky and looks like drift while tracking (issue #347: altitude
+    within 0.2 deg on every frame, azimuth a steady 134 deg out).
+    """
+    if not solved_center:
+        return None
+    site = config.get("observatory", {}) or {}
+    if site.get("latitude") is None or site.get("longitude") is None:
+        site = (config.get("safety", {}) or {}).get("observer", {}) or {}
+    date_obs = str(header.get("DATE-AVG") or header.get("DATE-OBS") or "").rstrip("Z")
+    try:
+        lat, lon = float(site["latitude"]), float(site["longitude"])
+        if (lat, lon) == (0.0, 0.0) or not date_obs:
+            return None
+        frame = AltAz(obstime=Time(date_obs, scale="utc"),
+                      location=EarthLocation(lat=lat * u.deg, lon=lon * u.deg))
+        want = SkyCoord(ra=ra_deg * u.deg, dec=dec_deg * u.deg).transform_to(frame)
+        real = SkyCoord(ra=solved_center["solved_ra_hours"] * 15 * u.deg,
+                        dec=solved_center["solved_dec_deg"] * u.deg).transform_to(frame)
+    except Exception as exc:
+        logger.debug("Could not compare altitude and azimuth: %s", exc)
+        return None
+    turned = (float(real.az.deg - want.az.deg) + 180.0) % 360.0 - 180.0
+    # Near the zenith azimuth means little.
+    if float(want.alt.deg) > 80.0 or abs(turned) < 5.0:
+        return None
+    return turned if abs(float(real.alt.deg - want.alt.deg)) <= 1.5 else None
+
+
 def _mount_sync_hint(solved_center: dict, offset_deg: Optional[float]) -> str:
     """How to recover pointing from a solved frame (issue #339)."""
     if not solved_center:
@@ -429,6 +463,14 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
         # A header-derived centre was never measured: don't offer it for a sync.
         solved_center = {}
     recovery = _mount_sync_hint(solved_center, pointing_offset_deg)
+    azimuth_off = (_lost_north(header, ra_deg, dec_deg, solved_center, config)
+                   if pointing_model_off else None)
+    if azimuth_off is not None:
+        recovery = (
+            f". The height above the horizon is right but the compass direction is "
+            f"{abs(azimuth_off):.0f}° off: the telescope has lost track of north. "
+            "A sync does not reliably fix this. Restart the telescope and run the "
+            "compass calibration in its own app, then try again")
     if not target_on_frame:
         if pointing_model_off:
             logger.error(
@@ -453,6 +495,8 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
                                     x_px=round(tx, 1), y_px=round(ty, 1),
                                     width=w, height=h, margin=margin,
                                     wcs_source=wcs_source, **solved_center,
+                                    azimuth_error_deg=(round(azimuth_off, 1)
+                                                       if azimuth_off is not None else None),
                                     pointing_offset_deg=(round(pointing_offset_deg, 3)
                                                          if pointing_offset_deg is not None else None))
 
@@ -3317,7 +3361,10 @@ def _compute_bjd_ex(header: dict, ra_deg: float, dec_deg: float,
     never BJD.  It is computed here, from the same parsed timestamp, rather
     than converted downstream from the BJD (see src/timescales.py).
     """
-    date_obs = header.get("DATE-OBS", "")
+    # A stack carries the mean of its frames' mid-points: the gaps between
+    # frames make half the summed exposure the wrong offset from its start.
+    stack_mid = header.get("DATE-AVG") if header.get("STACKN") else None
+    date_obs = stack_mid or header.get("DATE-OBS", "")
     t = None
     if date_obs:
         s = str(date_obs).strip()
@@ -3375,7 +3422,9 @@ def _compute_bjd_ex(header: dict, ra_deg: float, dec_deg: float,
             except (TypeError, ValueError):
                 continue
         prov["exptime_s"] = exptime
-        if midpoint and exptime is not None:
+        if stack_mid:
+            prov["time_ref"] = "mid_exposure"
+        elif midpoint and exptime is not None:
             t = t + (exptime / 2.0) * u.s
             prov["time_ref"] = "mid_exposure"
 
@@ -3524,7 +3573,8 @@ def _compute_airmass_ex(header: dict, config: dict) -> tuple:
     dec_deg = header.get("DEC")
     if dec_deg is None:
         dec_deg = header.get("CRVAL2")
-    date_obs = header.get("DATE-OBS", "")
+    date_obs = ((header.get("DATE-AVG") if header.get("STACKN") else None)
+                or header.get("DATE-OBS", ""))
 
     if ra_deg is None or dec_deg is None or not date_obs:
         return None, {

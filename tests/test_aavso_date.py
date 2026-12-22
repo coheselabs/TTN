@@ -174,6 +174,7 @@ def test_submit_pending_batch_persists_and_returns_response_path(monkeypatch, tm
     without touching the filesystem directly (issue #87)."""
     row = _row(id=1)
     monkeypatch.setattr(DP.db, "query", lambda *a, **k: [row])
+    monkeypatch.setattr(DP.db, "query_one", lambda *a, **k: None)
     monkeypatch.setattr(DP.db, "executemany", lambda *a, **k: None)
 
     inserted = {}

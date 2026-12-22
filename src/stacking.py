@@ -195,6 +195,9 @@ class LiveStacker:
         self.last_offset = (0.0, 0.0)
         self.last_rotation_deg = 0.0
         self.last_inliers = 0
+        # (start, exposure_s) of every stacked frame, unix seconds; None for a
+        # frame whose caller did not say.
+        self._frame_times: list = []
 
     def reset(self) -> None:
         self._ref_stars = None
@@ -205,15 +208,50 @@ class LiveStacker:
         self.last_offset = (0.0, 0.0)
         self.last_rotation_deg = 0.0
         self.last_inliers = 0
+        self._frame_times = []
 
-    def add_frame(self, image_array) -> dict:
+    def add_frame(self, image_array, started_at: Optional[float] = None,
+                  exposure_s: Optional[float] = None) -> dict:
         """
         Align ``image_array`` to the reference and add it to the stack.
 
         Returns a status dict: {accepted, reason, frames_stacked, frames_total,
         offset, rotation_deg, inliers, snr_gain}. ``offset`` is how far the
-        image centre moved.
+        image centre moved. ``started_at`` (unix seconds) and ``exposure_s``
+        time the frame; only frames that make it into the stack count.
         """
+        info = self._add_frame(image_array)
+        if info["accepted"]:
+            self._frame_times.append(
+                (float(started_at), float(exposure_s))
+                if started_at is not None and exposure_s else None)
+        return info
+
+    def timing_cards(self) -> dict:
+        """FITS time cards for the stack, or {} unless every frame was timed.
+
+        DATE-AVG is the mean of the stacked frames' own mid-points. Half the
+        summed exposure is not: readout, alignment failures and waits sit
+        between the frames (issue #366).
+        """
+        times = self._frame_times
+        if not times or any(t is None for t in times):
+            return {}
+        from datetime import datetime, timezone
+
+        def iso(t: float) -> str:
+            return datetime.fromtimestamp(t, timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%S.%f")[:-3]
+
+        return {
+            "DATE-OBS": iso(min(start for start, _ in times)),
+            "DATE-AVG": iso(sum(start + exp / 2 for start, exp in times) / len(times)),
+            "DATE-END": iso(max(start + exp for start, exp in times)),
+            "EXPTIME": round(sum(exp for _, exp in times), 3),
+            "SUBEXP": round(times[0][1], 3),
+        }
+
+    def _add_frame(self, image_array) -> dict:
         self.frames_total += 1
         try:
             data = _to_2d(image_array)
@@ -343,7 +381,11 @@ class LiveStacker:
             hdr["BZERO"] = 0.0
             hdr["STACKN"] = (int(self.frames_stacked), "frames coadded")
             hdr["SNRGN"] = (round(self.snr_gain(), 3), "approx SNR gain vs single frame")
-            hdr["DATE-OBS"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            # DATE is when the file was written. DATE-OBS is only ever when the
+            # light was collected; without it the cloud keeps the stack from AAVSO.
+            hdr["DATE"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+            for key, value in self.timing_cards().items():
+                hdr[key] = value
             hdr["HISTORY"] = (
                 f"TTN LiveStacker coadd of {self.frames_stacked} frames "
                 f"(issue #132 science export)"
