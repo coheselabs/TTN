@@ -333,14 +333,37 @@ def _referer(page) -> dict:
     return {"Referer": url} if url else {}
 
 
+def _where(resp) -> str:
+    """Host and path of a response, never its query (Auth0 state lives there)."""
+    try:
+        parts = urlsplit(getattr(resp, "url", "") or "")
+        return f"{parts.netloc.lower()}{parts.path}" or "an unknown page"
+    except ValueError:
+        return "an unknown page"
+
+
+def _page_shows_captcha(resp) -> bool:
+    """A rendered captcha widget, not the captcha code Auth0 ships on every page."""
+    text = getattr(resp, "text", "") or ""
+    return bool(re.search(
+        r"""data-captcha-sitekey\s*=|id=["']ulp-(recaptcha|hcaptcha|"""
+        r"""friendly-captcha|arkose|auth0-v2-captcha)|class=["'][^"']*g-recaptcha""",
+        text, re.IGNORECASE))
+
+
 def _sign_in(session, resp, username: str, password: str, timeout: float,
-             app_url: str = SUBMIT_URL):
+             app_url: str = SUBMIT_URL, stop: Optional[list] = None):
     """Walk the login pages, filling credentials where a form asks for them.
 
     Returns the page that got us back into the application, or None when the
     chain stopped somewhere this module cannot answer (Auth0 challenge, MFA).
+    When ``stop`` is a list, a sentence saying where and why it stopped is
+    appended to it, so the failure can be reported without reading the log.
     """
+    if stop is None:
+        stop = []
     password_sent = False
+    last = resp
     for _ in range(_MAX_LOGIN_HOPS):
         forms = parse_forms(getattr(resp, "text", "") or "",
                             getattr(resp, "url", "") or "")
@@ -349,22 +372,46 @@ def _sign_in(session, resp, username: str, password: str, timeout: float,
             return resp                      # already back on the app
         form = _find_login_form(forms)
         if form is None:
+            stop.append(f"the page at {_where(resp)} offered no form to continue")
             return None                      # a page with no way forward
 
         if form.has_password and password_sent:
-            return None          # refused; retrying could lock the account
+            # refused; retrying could lock the account
+            if _page_shows_captcha(resp):
+                stop.append(f"the sign-in at {_where(resp)} asked for a captcha, "
+                            "which only a person in a browser can answer")
+            else:
+                stop.append(f"the sign-in form at {_where(resp)} was shown again "
+                            "after the password was sent (refused credentials, "
+                            "or a check this node cannot answer)")
+            return None
         data = form.payload()
         if form.has_password:
             password_sent = True
             data = _fill(data, _username_fields(form), username)
             data = _fill(data, _password_fields(form), password)
         logger.info("AAVSO sign-in: POST %s", form.action)
-        resp = session.post(form.action, data=data, timeout=timeout,
-                            headers=_referer(resp), allow_redirects=True)
+        try:
+            resp = session.post(form.action, data=data, timeout=timeout,
+                                headers=_referer(resp), allow_redirects=True)
+        except Exception as exc:
+            stop.append(f"posting the sign-in form at {_where(last)} failed "
+                        f"({type(exc).__name__})")
+            raise
+        last = resp
+        status = getattr(resp, "status_code", None)
+        if status is not None and status >= 400 and not form.has_password:
+            stop.append(f"posting the sign-in form at {_where(resp)} answered HTTP {status}")
+            return None
         # Only a page back on the application counts as signed in; an Auth0
         # host (challenge, MFA, consent) means the chain is not finished.
         if not _needs_sign_in(resp) and _host(getattr(resp, "url", "")) == _host(app_url):
             return resp
+    if _page_shows_captcha(resp):
+        stop.append(f"the sign-in stopped at {_where(resp)}, which shows a captcha")
+    else:
+        stop.append(f"the sign-in was still not finished after {_MAX_LOGIN_HOPS} "
+                    f"steps; last page {_where(resp)}")
     return None
 
 
@@ -448,13 +495,18 @@ def _open_submission_page(session, url: str, username: str, password: str,
                 http_status=getattr(page, "status_code", None),
                 response_text=getattr(page, "text", "") or "",
             )
-        page = _sign_in(session, page, username, password, timeout, url)
+        stop: List[str] = []
+        page = _sign_in(session, page, username, password, timeout, url, stop)
         if page is None or _needs_sign_in(page):
+            if page is not None and not stop:
+                stop.append(f"the sign-in ended back at {_where(page)}, "
+                            "which still asks for a sign-in")
+            detail = f": {stop[-1]}" if stop else ""
             return None, Result(
                 "error",
                 message=("WebObs 2.0 sign-in did not complete (Auth0 may require a "
                          "browser challenge) — set aavso.session_cookie from a "
-                         "signed-in browser"),
+                         f"signed-in browser{detail}"),
                 http_status=getattr(page, "status_code", None),
                 response_text=getattr(page, "text", "") or "",
             )
