@@ -10006,6 +10006,12 @@ def _aavso_user_advice(status: str, raw: str) -> Optional[str]:
         return ("The measurement was not sent because no AAVSO sign-in is set "
                 "up on this telescope's computer. " + saved +
                 "An AAVSO sign-in has to be set up before it can be sent.")
+    unsure = ("AAVSO did not confirm the measurement, so it may or may not "
+              "have arrived. " + saved + "Check your observations on the "
+              "AAVSO website, or ask the Telescope Net team, before sending "
+              "it again.")
+    if status == "unconfirmed":
+        return unsure
     if status != "error":
         return None
     if raw.startswith("observer_code not configured"):
@@ -10019,10 +10025,7 @@ def _aavso_user_advice(status: str, raw: str) -> Optional[str]:
                 "sign-in is fixed; you can report this to the Telescope Net team.")
     if "upload timed out" in raw or "confirm timed out" in raw or (
             raw.startswith("unrecognised webobs")):
-        return ("AAVSO did not confirm the measurement, so it may or may not "
-                "have arrived. " + saved + "Check your observations on the "
-                "AAVSO website, or ask the Telescope Net team, before sending "
-                "it again.")
+        return unsure
     return ("The measurement could not be sent to AAVSO. " + saved +
             "You can ask me to try again later tonight.")
 

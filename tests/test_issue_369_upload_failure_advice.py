@@ -25,6 +25,7 @@ SIGN_IN = ("WebObs 2.0 sign-in did not complete (Auth0 may require a browser "
     ("error", "unrecognised WebObs 2.0 response (no success token)", "may or may not"),
     ("error", "connection error: /Users/someone/secret", "could not be sent"),
     ("rejected", "WebObs 2.0 reported errors", "did not accept"),
+    ("unconfirmed", "Submit was pressed; not in the archive yet", "may or may not"),
 ])
 def test_failure_is_explained_plainly(status, raw, expected):
     out = dash._aavso_public_result({"status": status, "message": raw})
