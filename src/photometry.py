@@ -1968,6 +1968,88 @@ def _count_stars(fits_path: str) -> Optional[int]:
         return None
 
 
+
+# A detection counts as a real star only if the image, smoothed to about a
+# star's width, is still this many sigma above the smoothed noise there.
+# DAOStarFinder's 5-sigma threshold is on a kernel that follows single-pixel
+# noise, so on the luminance of a blank Bayer frame it reported 342-367
+# "stars" whose peaks were only ~4 sigma (Starfront 2026-12-22, RX And).
+_REAL_STAR_SMOOTH_SIGMA = 1.5
+_REAL_STAR_MIN_SIGMA = 6.0
+_BLANK_PICTURE_MAX_REAL_STARS = 2
+BLANK_PICTURE_MESSAGE = (
+    "This picture looks blank: no real stars were found. Check for clouds, "
+    "and that the telescope's arm is open.")
+
+
+def _count_real_stars(fits_path: str) -> Optional[int]:
+    """Detections that are real stars, not noise or hot pixels, or None.
+
+    Same candidates as ``_count_stars``; each is kept only when the frame
+    smoothed with a Gaussian of sigma 1.5 px is at least 6 sigma above the
+    smoothed background at the candidate's position. Used only to word the
+    failure message: it never decides whether a frame is solved or rejected.
+    """
+    try:
+        from astropy.stats import sigma_clipped_stats
+        from photutils.detection import DAOStarFinder
+        from scipy.ndimage import gaussian_filter
+
+        data = np.asarray(fits.getdata(fits_path, ignore_missing_simple=True), dtype=float)
+        while data.ndim > 2:
+            data = data[0]
+        if data.ndim != 2:
+            return None
+        _, median, std = sigma_clipped_stats(data, sigma=3.0)
+        if not std > 0:
+            return 0
+        found = DAOStarFinder(fwhm=4.0, threshold=5.0 * std)(data - median)
+        if found is None or len(found) == 0:
+            return 0
+        xc = "x_centroid" if "x_centroid" in found.colnames else "xcentroid"
+        yc = "y_centroid" if "y_centroid" in found.colnames else "ycentroid"
+        smooth = gaussian_filter(data - median, _REAL_STAR_SMOOTH_SIGMA)
+        smooth_std = 1.4826 * float(np.median(np.abs(smooth - np.median(smooth))))
+        if not smooth_std > 0:
+            return 0
+        h, w = data.shape
+        real = 0
+        for x, y in zip(found[xc], found[yc]):
+            ix, iy = int(round(float(x))), int(round(float(y)))
+            if (0 <= ix < w and 0 <= iy < h
+                    and smooth[iy, ix] >= _REAL_STAR_MIN_SIGMA * smooth_std):
+                real += 1
+        return real
+    except Exception as exc:
+        logger.debug("Real-star count for solve diagnostics failed: %s", exc)
+        return None
+
+
+def blank_picture_check(fits_path: str) -> Optional[dict]:
+    """Report when a saved frame shows no real stars, else None.
+
+    Advisory only, for the exposure result: it never rejects a frame or
+    changes a solve. Uses the same image ASTAP solves (the luminance of a
+    Bayer mosaic) and the noise-aware star count. Frames whose stars are
+    trailed are left to the trailing diagnosis. Never raises.
+    """
+    lum_path = None
+    try:
+        lum_path = _bayer_luminance_copy(fits_path)
+        path = lum_path or fits_path
+        real = _count_real_stars(path)
+        if real is None or real > _BLANK_PICTURE_MAX_REAL_STARS:
+            return None
+        elongation = _median_star_elongation(path)
+        if elongation is not None and elongation >= _TRAILED_ELONGATION:
+            return None
+        return {"real_stars": real, "message": BLANK_PICTURE_MESSAGE}
+    except Exception as exc:
+        logger.debug("Blank-picture check failed: %s", exc)
+        return None
+    finally:
+        _remove_solve_files(lum_path)
+
 def _replace_hot_pixels(data: np.ndarray) -> np.ndarray:
     """Raw mosaic with isolated hot/dead-pixel spikes replaced, for solving.
 
@@ -2125,6 +2207,7 @@ def _run_astap_on(fits_path: str, ra_deg: float, dec_deg: float,
 
     stars = _count_stars(fits_path)
     elongation = _median_star_elongation(fits_path) if stars else None
+    real_stars = _count_real_stars(fits_path)
     # Issue #262: a mount several degrees off (wrong clock or site, #261)
     # puts the true field outside a 10-30 degree hint, and the frame fails
     # however many stars it has. When ASTAP ran, found nothing, and the frame
@@ -2149,13 +2232,17 @@ def _run_astap_on(fits_path: str, ra_deg: float, dec_deg: float,
     attempts = ", ".join(
         f"-r {r:g} -fov {'default' if f is None else 'auto' if f == 0 else f'{f:.3f}'}"
         for r, f in tried)
-    context = (f"stars={'unknown' if stars is None else stars}, "
+    # Report the noise-aware count; the raw detection count still decides
+    # whether a blind search is tried.
+    shown_stars = stars if real_stars is None else real_stars
+    context = (f"stars={'unknown' if shown_stars is None else shown_stars}, "
                f"db={'+'.join(f.upper() for f in families) or 'not detected'}, "
                f"tried {attempts}")
     if elongation is not None:
         context += f", elongation={elongation:.2f}"
     cause = _likely_solve_failure_cause(
-        result.message, stars, elongation, bool(warning), blind_tried)
+        result.message, stars, elongation, bool(warning), blind_tried,
+        real_stars=real_stars)
     message = (f"{result.message} [{context}]"
                + (f" {warning}" if warning else "")
                + (f" Likely cause: {cause}." if cause else ""))
@@ -2376,11 +2463,17 @@ def _solved_offset_from_hint(fits_path: str, ra_deg: float,
 def _likely_solve_failure_cause(message: Optional[str], stars: Optional[int],
                                 elongation: Optional[float],
                                 coverage_warned: bool,
-                                blind_tried: bool) -> Optional[str]:
+                                blind_tried: bool,
+                                real_stars: Optional[int] = None) -> Optional[str]:
     """One plain reason a solve failed, from what the frame shows (#262)."""
     text = str(message or "").lower()
     if "timed out" in text or "access violation" in text or "not found at" in text:
         return None  # the message already says what happened
+    if (real_stars is not None and real_stars <= _BLANK_PICTURE_MAX_REAL_STARS
+            and not (elongation is not None and elongation >= _TRAILED_ELONGATION)):
+        # Hundreds of noise detections used to read as "enough round stars"
+        # and blame the plate scale. Say the picture is blank instead.
+        return BLANK_PICTURE_MESSAGE.rstrip(".")
     if stars is not None and stars < 15:
         return (f"only {stars} stars were detected, so the frame is too empty "
                 "to match: check for cloud, dew, a closed cover or focus")

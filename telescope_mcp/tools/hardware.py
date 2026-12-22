@@ -646,10 +646,13 @@ def register(server, agent: AgentClient) -> None:
                 continue
             last = seen
             if last.get("done"):
-                return {**started, "done": True,
-                        "fits_written": last.get("fits_written"),
-                        "error": last.get("error"),
-                        "elapsed_s": last.get("elapsed_s")}
+                out = {**started, "done": True,
+                       "fits_written": last.get("fits_written"),
+                       "error": last.get("error"),
+                       "elapsed_s": last.get("elapsed_s")}
+                if last.get("picture_warning"):
+                    out["picture_warning"] = last["picture_warning"]
+                return out
         return {**started, **_pending_exposure(req, last)}
 
     @server.tool(annotations=READ_ONLY)
@@ -673,10 +676,13 @@ def register(server, agent: AgentClient) -> None:
                               "with node_fits_list (its file name contains "
                               "the request id)")}
         if seen.get("done"):
-            return {"ok": True, "request_id": req, "done": True,
-                    "fits_written": seen.get("fits_written"),
-                    "error": seen.get("error"),
-                    "elapsed_s": seen.get("elapsed_s")}
+            out = {"ok": True, "request_id": req, "done": True,
+                   "fits_written": seen.get("fits_written"),
+                   "error": seen.get("error"),
+                   "elapsed_s": seen.get("elapsed_s")}
+            if seen.get("picture_warning"):
+                out["picture_warning"] = seen["picture_warning"]
+            return out
         return {"ok": True, **_pending_exposure(req, seen)}
 
     @server.tool()
