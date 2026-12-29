@@ -7809,6 +7809,109 @@ def _publish_park_state(tel) -> None:
         logger.debug("Park state publish: atpark read failed: %s", exc)
 
 
+_IDLE_SAFETY_POLL_S = 5.0
+_idle_safety_stop = threading.Event()
+
+
+def _node_unattended_work_active() -> bool:
+    """True while the node itself is driving a schedule, stack, imaging, centering, focus, or exposure."""
+    with _sched_lock:
+        if _sched_state.get("running"):
+            return True
+    with _imaging_lock:
+        if _imaging_state.get("running"):
+            return True
+    with _stack_lock:
+        if _stack_state.get("running"):
+            return True
+    with _center_lock:
+        if _center_state.get("running"):
+            return True
+    with _focus_lock:
+        if _focus_state.get("running"):
+            return True
+    with _state_lock:
+        if _state["camera"].get("exposing"):
+            return True
+    return False
+
+
+def _idle_safety_tick() -> Optional[dict]:
+    """Auto-park and stop tracking if a controlling session went idle mid-run (#388).
+
+    Only fires when a held control lock actually expires (never on an explicit
+    release), and never interrupts unattended work the node itself is driving.
+    """
+    if not _control_lock.enabled or not _control_lock.auto_park_on_idle:
+        return None
+    expired = _control_lock.consume_expired()
+    if expired is None:
+        return None
+    client = expired.get("client") or "unknown"
+    if _node_unattended_work_active():
+        logger.info(
+            "Control lock for %r expired while node-driven work is active — "
+            "leaving run undisturbed (issue #388)", client,
+        )
+        return {"action": "deferred_active_run", "client": client}
+    tel = _tel
+    if tel is None:
+        return {"action": "no_telescope", "client": client}
+    try:
+        with _device_lock:
+            try:
+                parked = bool(tel.is_parked())
+            except Exception:
+                parked = False
+            try:
+                tracking = bool(tel.is_tracking())
+            except Exception:
+                tracking = True
+            if parked and not tracking:
+                return {"action": "already_safe", "client": client}
+            logger.warning(
+                "Controlling session %r went idle with telescope active "
+                "(parked=%s tracking=%s) — stopping tracking and parking (issue #388)",
+                client, parked, tracking,
+            )
+            try:
+                tel.set_tracking(False)
+            except Exception as exc:
+                logger.debug("Idle auto-park: set_tracking(False) failed: %s", exc)
+            result = tel.park()
+            try:
+                now_parked = bool(tel.is_parked())
+            except Exception:
+                now_parked = None
+            if _safety_mgr is not None and now_parked is not None:
+                _safety_mgr.record_park_state(tel, now_parked)
+        with _state_lock:
+            _state["telescope"]["tracking"] = False
+            if now_parked is not None:
+                _state["telescope"]["parked"] = now_parked
+        _telemetry.event(
+            "control_lock_idle_auto_park",
+            severity="warning",
+            detail={"client": client, "result": str(result), "parked": now_parked},
+        )
+        return {"action": "auto_parked", "client": client, "result": result, "parked": now_parked}
+    except Exception as exc:
+        logger.error("Idle auto-park after %r expired failed: %s", client, exc)
+        return {"action": "failed", "client": client, "error": str(exc)}
+
+
+def _start_idle_safety_watchdog() -> threading.Thread:
+    _idle_safety_stop.clear()
+    def _loop():
+        while not _idle_safety_stop.wait(_IDLE_SAFETY_POLL_S):
+            try:
+                _idle_safety_tick()
+            except Exception as exc:
+                logger.debug("Idle safety watchdog tick error: %s", exc)
+    t = threading.Thread(target=_loop, daemon=True, name="idle-safety-watchdog")
+    t.start()
+    return t
+
 @app.route("/api/telescope/park", methods=["POST"])
 def api_park():
     tel = _tel
@@ -13057,6 +13160,7 @@ def launch(port: int = 5173) -> None:
     )
     _supervisor.start()
     _start_self_updater()
+    _start_idle_safety_watchdog()
 
     flask_thread = threading.Thread(
         target=lambda: app.run(
@@ -13086,6 +13190,7 @@ def launch(port: int = 5173) -> None:
         print("\n  Shutting down.", file=sys.__stdout__)
     finally:
         _pier_cam_stop.set()
+        _idle_safety_stop.set()
         if _cloud is not None:
             _cloud.stop()
         if _commissioning is not None:
