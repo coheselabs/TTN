@@ -374,9 +374,9 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
     if (ra_deg is None or dec_deg is None) and header.get("OBJCTRA") and header.get("OBJCTDEC"):
         # Fallback 2: sexagesimal or numeric OBJCTRA/OBJCTDEC cards.
         try:
-            from astropy.coordinates import SkyCoord
-            import astropy.units as u
-            sc = SkyCoord(str(header["OBJCTRA"]), str(header["OBJCTDEC"]), unit=(u.hourangle, u.deg))
+            from astropy.coordinates import SkyCoord as _SkyCoord
+            import astropy.units as _u
+            sc = _SkyCoord(str(header["OBJCTRA"]), str(header["OBJCTDEC"]), unit=(_u.hourangle, _u.deg))
             ra_deg, dec_deg = float(sc.ra.deg), float(sc.dec.deg)
         except Exception:
             pass
