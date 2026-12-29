@@ -190,6 +190,39 @@ def angular_separation_arcmin(ra1: float, dec1: float, ra2: float, dec2: float) 
     return math.degrees(math.atan2(num, den)) * 60.0
 
 
+# A miss beyond this leaves the target outside a Seestar-sized field (about
+# 0.7 x 1.3 degrees), so a frame taken there is not a frame of the target.
+TARGET_OUT_OF_FRAME_ARCMIN = 60.0
+
+
+def _miss_advice(error_arcmin: float, solved: Optional[tuple] = None,
+                 synced: bool = False) -> str:
+    """What the person can do after centering ends off target (issue #382).
+
+    ``solved`` is the (ra_deg, dec_deg) of a frame taken where the mount still
+    points; leave it None when the mount has moved since the last solve.
+    """
+    if error_arcmin <= TARGET_OUT_OF_FRAME_ARCMIN:
+        return (" The target may still be near the edge of the frame. "
+                "Run centering again.")
+    advice = (
+        " The target is not in the frame, so do not expose or stack it. "
+        "Next: check the mount is level and on firm ground, redo its level and "
+        "compass calibration or alignment (in the Seestar app for a Seestar), "
+        "check its clock and site with node_mount_site_time, then run centering "
+        "again.")
+    if solved is not None and not synced:
+        large = (", allow_large_offset=true"
+                 if error_arcmin > 15.0 * 60.0 else "")
+        advice += (
+            " To try a software fix first, and only if the mount has not moved "
+            f"since, call node_mount_sync(ra_hours={solved[0] / 15.0:.5f}, "
+            f"dec_deg={solved[1]:.5f}, confirm=true{large}) and run centering "
+            "again.")
+    return advice + (" If it misses by this much again, stop for tonight and "
+                     "get the mount checked.")
+
+
 def center_on_target(
     slew_fn: Callable[[float, float], None],
     capture_fn: Callable[[], object],
@@ -372,7 +405,7 @@ def center_on_target(
                     f"Centering stopped because the pointing error increased "
                     f"from {previous_error:.1f}′ to {error:.1f}′ after the "
                     "last correction."
-                )
+                ) + _miss_advice(error, last_solved, synced)
                 logger.warning(message)
                 return CenterResult(False, target_ra, target_dec, solved_ra,
                                     solved_dec, error, iterations, message)
@@ -439,11 +472,20 @@ def center_on_target(
             + detail
         )
 
-    final_ra, final_dec = (last_solved if last_solved else (None, None))
-    logger.warning("Auto-centering did not reach tolerance in %d iterations "
-                   "(last error %.2f′)", max_iterations, last_error or float("nan"))
+    final_ra, final_dec = last_solved
+    # Every failed run says why and what to do next: without a message the
+    # status read "done" with no error at all (issue #382).
+    miss = (f"{last_error / 60.0:.1f}°" if last_error >= 60.0
+            else f"{last_error:.1f}′")
+    mount_unmoved = iterations[-1].solved_ra is not None
+    message = (
+        f"Centering did not reach the target in {max_iterations} attempt(s): "
+        f"the last solved frame was {miss} from it (tolerance "
+        f"{tolerance_arcmin:.1f}′)."
+    ) + _miss_advice(last_error, last_solved if mount_unmoved else None, synced)
+    logger.warning(message)
     return CenterResult(False, target_ra, target_dec, final_ra, final_dec,
-                        last_error, iterations)
+                        last_error, iterations, message)
 
 
 # Reason the most recent solve_image_array() call failed, if any (e.g. ASTAP's
