@@ -2869,6 +2869,9 @@ _DRIFT_READOUT_TOLERANCE_DEG = 0.05
 # faster change is something moving the mount, not a failure to track.
 _DRIFT_MIN_MOVE_DEG = 0.5
 _DRIFT_MIN_RATE_DEG_PER_MIN = 0.05
+# Until this long has passed, a small movement proves nothing: the slowest drift
+# looked for has not yet covered _DRIFT_MIN_MOVE_DEG.
+_DRIFT_SETTLE_S = 60.0 * _DRIFT_MIN_MOVE_DEG / _DRIFT_MIN_RATE_DEG_PER_MIN
 _DRIFT_MAX_RATE_DEG_PER_MIN = 0.5
 # A frame queued long after its exposure cannot be matched to a mount state.
 _DRIFT_MAX_QUEUE_LAG_S = 180.0
@@ -2888,8 +2891,9 @@ def _separation_deg(ra1_hours: float, dec1_deg: float,
 
 def _solved_frame_sample(fits_path: str, rejection: dict) -> Optional[dict]:
     """The solved centre, capture time and mount state of one frame, or None."""
-    ra = rejection.get("solved_ra_hours")
-    dec = rejection.get("solved_dec_deg")
+    detail = rejection.get("detail") or {}
+    ra = detail.get("solved_ra_hours")
+    dec = detail.get("solved_dec_deg")
     if ra is None or dec is None:
         return None
     with _frame_tracking_lock:
@@ -2956,19 +2960,38 @@ def _check_sky_drift(fits_path: str, rejection: dict) -> Optional[dict]:
         gap = sample["at"] - ref["at"]
         if abs(gap) < _DRIFT_MIN_GAP_S:
             return None  # keep the older frame as the longer baseline
-        _drift_reference = sample
         if not 0 < gap <= _DRIFT_MAX_GAP_S:
+            _drift_reference = sample
             return None
         moved = _separation_deg(
             ref["solved_ra_hours"], ref["solved_dec_deg"],
             sample["solved_ra_hours"], sample["solved_dec_deg"])
+        if moved < _DRIFT_MIN_MOVE_DEG and gap < _DRIFT_SETTLE_S:
+            # Frames a minute or two apart: keep the older one, or a steady
+            # drift never adds up to enough to be seen.
+            return None
+        _drift_reference = sample
         rate = moved / (gap / 60.0)
         if not (moved >= _DRIFT_MIN_MOVE_DEG and _DRIFT_MIN_RATE_DEG_PER_MIN
                 <= rate <= _DRIFT_MAX_RATE_DEG_PER_MIN):
             with _state_lock:
                 _state["telescope"]["sky_drift"] = None
             return None
+        # The same frame may show why: altitude right, compass bearing wrong.
+        azimuth_off = (rejection.get("detail") or {}).get("azimuth_error_deg")
+        if azimuth_off is None:
+            cause = (
+                "It is not tracking the sky, so a slew or mount sync is "
+                "unlikely to hold. Check the telescope in the Seestar app or "
+                "restart it.")
+        else:
+            cause = (
+                f"Its compass direction is {abs(azimuth_off):.0f}° off, so it "
+                "follows the target at the wrong bearing and the field slides. "
+                "A slew or mount sync is unlikely to hold. Restart the "
+                "telescope and run the compass calibration in its own app.")
         result = {
+            "azimuth_error_deg": azimuth_off,
             "moved_deg": round(moved, 3),
             "over_s": round(gap),
             "rate_deg_per_min": round(rate, 3),
@@ -2981,9 +3004,7 @@ def _check_sky_drift(fits_path: str, rejection: dict) -> Optional[dict]:
             "message": (
                 f"The sky is moving under the telescope: solved frames moved "
                 f"{moved:.2f}° in {gap / 60.0:.1f} min ({rate:.2f}°/min) while "
-                "the mount reported tracking and an unchanged position. It is "
-                "not tracking the sky, so a slew or mount sync is unlikely to "
-                "hold. Check the telescope in the Seestar app or restart it."),
+                f"the mount reported tracking and an unchanged position. {cause}"),
         }
         logger.warning("%s", result["message"])
         with _state_lock:
@@ -2996,6 +3017,7 @@ def _check_sky_drift(fits_path: str, rejection: dict) -> Optional[dict]:
                 "sky_drift_while_tracking", severity="warning",
                 detail={k: result[k] for k in
                         ("moved_deg", "over_s", "rate_deg_per_min",
+                         "azimuth_error_deg",
                          "solved_from", "solved_to", "mount_from", "mount_to")})
         return result
     except Exception as exc:  # noqa: BLE001 - diagnostics must never block photometry
@@ -3122,8 +3144,10 @@ def _run_photometry_bg(fits_path: str, target_name: str | None = None,
         if rejection:
             drift = _check_sky_drift(fits_path, rejection)
             if drift:
-                rejection["message"] = (
-                    f"{rejection.get('message', '')} {drift['message']}".strip())
+                said = str(rejection.get("message") or "").strip()
+                if said and said[-1] not in ".!?)":
+                    said += "."
+                rejection["message"] = f"{said} {drift['message']}".strip()
         elif result:
             with _state_lock:
                 _state["telescope"]["sky_drift"] = None
