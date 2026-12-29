@@ -33,6 +33,7 @@ import argparse
 
 from mcp.server import MCPServer
 
+from . import lifecycle
 from .client import AgentClient, CloudClient
 from .node_server import NodeMCPServer
 from .tools import (admin, hardware, images, integrity, member, network,
@@ -213,7 +214,7 @@ def main() -> None:
                         help="serve only the tools for this telescope, with no "
                              "network account: nothing is uploaded or shared")
     args = parser.parse_args()
-    build_server(with_cloud=not args.local).run("stdio")
+    lifecycle.serve(lambda: build_server(with_cloud=not args.local))
 
 
 if __name__ == "__main__":

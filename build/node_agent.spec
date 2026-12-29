@@ -33,6 +33,7 @@ hidden_imports = [
     # ── MCP tool interface (imported lazily behind --mcp, so static analysis
     #    never reaches it) ───────────────────────────────────────────────────
     "telescope_mcp",
+    "telescope_mcp.lifecycle",
     "telescope_mcp.local_server",
     "telescope_mcp.node_server",
     "telescope_mcp.register_client",
