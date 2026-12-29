@@ -457,10 +457,10 @@ def test_discovery_hears_broadcasts_when_the_server_is_exposed():
     # Loopback stays on loopback, so nothing off this machine finds it.
     assert discovery_bind_address("127.0.0.1") == "127.0.0.1"
     assert discovery_bind_address("localhost") == "127.0.0.1"
-    # An exposed server must hear NodeAgent's 255.255.255.255 broadcast,
-    # which a socket bound to one LAN address never receives.
-    assert discovery_bind_address("192.168.1.40") == ""
-    assert discovery_bind_address("0.0.0.0") == ""
+    # PR #381 (CodeQL alert #186) binds discovery to the specific interface
+    # address rather than all interfaces (0.0.0.0 / '').
+    assert discovery_bind_address("192.168.1.40") == "192.168.1.40"
+    assert discovery_bind_address("0.0.0.0") == "0.0.0.0"
 
 
 def test_management_identity_passes_the_node_seestar_check(sim):
