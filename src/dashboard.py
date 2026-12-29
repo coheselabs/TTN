@@ -61,6 +61,7 @@ from src.telescope_specs import enrich_config_with_telescope
 from src.stacking import LiveStacker
 from src.cloud_communicator import CloudCommunicator
 from src import telemetry as _telemetry
+from src import park_log as _park_log
 from src.node_supervisor import NodeSupervisor
 from src import setup_assistant
 from src.commissioning import CommissioningManager
@@ -115,6 +116,24 @@ def _bad_client_response():
 def _request_client() -> str:
     """The name the caller gave in X-Telescope-Client ("" for none)."""
     return normalise_client(request.headers.get(CLIENT_HEADER))
+
+
+def _request_actor() -> str:
+    """Who sent this request, as far as it says (issue #384)."""
+    try:
+        client = _request_client()
+    except InvalidClient:
+        client = ""
+    if client:
+        return client
+    agent = str(request.headers.get("User-Agent") or "")[:80]
+    return f"unnamed client ({agent})" if agent else "unnamed client"
+
+
+def _record_safety_park(reason: str):
+    """SafetyManager.on_park: dawn, lost link, cloud timeout or shutdown."""
+    entry = _park_log.begin("safety", reason)
+    return lambda result: _park_log.finish(entry, result)
 
 
 @app.before_request
@@ -3461,7 +3480,7 @@ def _cloud_disconnect_tick() -> None:
 
         def _park() -> None:
             try:
-                with _device_lock:
+                with _device_lock, _park_log.commanded("cloud_disconnect", reason):
                     _tel.park()
                 logger.info("Park complete after cloud disconnect")
             except Exception as exc:
@@ -4751,6 +4770,12 @@ def _commanded_slew_snapshot() -> Optional[tuple]:
     return ra, dec, ts
 
 
+def _park_note() -> str:
+    """Name a recent park, to explain a field that moved (issue #384)."""
+    note = _park_log.recent_summary()
+    return f" ({note})" if note else ""
+
+
 def _stack_left_target(start_goto: Optional[tuple],
                        ref_ra_h: Optional[float],
                        ref_dec: Optional[float],
@@ -4810,7 +4835,7 @@ def _stack_left_target(start_goto: Optional[tuple],
         # async goto returns), so any later motion is not this nudge.
         settled["ts"] = now[2]
     if slewing:
-        return "the mount started slewing"
+        return "the mount started slewing" + _park_note()
     if ref_ra_h is None or ref_dec is None:
         return None
     ra_h, dec = _read_mount_radec()
@@ -4819,7 +4844,7 @@ def _stack_left_target(start_goto: Optional[tuple],
     if _pointing_off_target(ra_h, dec, ref_ra_h, ref_dec):
         return (f"the mount reads RA {ra_h:.4f} h Dec {dec:+.4f}\u00b0, more "
                 f"than {_POINTING_TOLERANCE_DEG:.0f}\u00b0 from where the "
-                f"stack started")
+                f"stack started" + _park_note())
     return None
 
 
@@ -5864,11 +5889,14 @@ def _on_cloud_tonight(intent: dict) -> None:
             logger.debug("Abort on stand-down failed: %s", exc)
         try:
             if _tel is not None:
-                with _device_lock:
+                with _device_lock, _park_log.commanded(
+                        "tonight_stand_down", reason,
+                        actor=f"cloud intent, decided by "
+                              f"{intent.get('decided_via') or 'unknown'}"):
                     _tel.park()
                 logger.info("Parked on stand-down")
         except Exception as exc:
-            logger.debug("Park on stand-down failed: %s", exc)
+            logger.warning("Park on stand-down failed: %s", exc)
 
 
 def _tonight_intent() -> dict:
@@ -6044,7 +6072,9 @@ def _run_imaging_block(target: Optional[dict] = None,
                 try:
                     # A failed initial slew must not leave a tracking mount
                     # running when this imaging block exits before stacking.
-                    _tel.park()
+                    with _park_log.commanded(
+                            "imaging", f"the slew to {name} did not start"):
+                        _tel.park()
                 except Exception as park_exc:
                     logger.error("Imaging: could not park after failed slew: %s", park_exc)
                 raise RuntimeError(
@@ -6095,7 +6125,8 @@ def _run_imaging_block(target: Optional[dict] = None,
             if not busy_refusal:
                 # Centering ran and failed: nothing else owns the mount.
                 try:
-                    with _device_lock:
+                    with _device_lock, _park_log.commanded(
+                            "imaging", f"{msg} ({name})"):
                         _tel.park()
                 except Exception as park_exc:
                     logger.error("Imaging: could not park after unconfirmed field: %s",
@@ -6138,12 +6169,26 @@ def _run_imaging_block(target: Optional[dict] = None,
                 and (until is None or time.time() < until)
                 and _slew_rejection(ra, dec) is None)
 
+    ended = ""
     while _hold():
         if _safety_mgr is not None and not _safety_mgr.is_safe():
-            logger.info("Imaging: stopping — %s",
-                        _safety_mgr.status().get("reason") or "unsafe")
+            ended = f"unsafe: {_safety_mgr.status().get('reason') or 'unknown'}"
             break
         time.sleep(5)
+    if not ended:
+        if stop is not None and stop.is_set():
+            ended = "the imaging window was stopped on request"
+        elif _stand_down_latched():
+            ended = f"stood down ({_stand_down_latch_detail()})"
+        elif until is not None and time.time() >= until:
+            ended = "the requested imaging time was up"
+        elif stop is None and _sched_cancelled():
+            ended = "the schedule was cancelled"
+        elif stop is None:
+            ended = "tonight is no longer observing"
+        else:
+            ended = str(_slew_rejection(ra, dec) or "the imaging hold ended")
+    logger.info("Imaging: stopping — %s", ended)
 
     # Tell the background stacking thread to stop -- without this it keeps
     # calling _cam.expose() (sized for up to ~10h of frames) regardless of
@@ -6159,15 +6204,17 @@ def _run_imaging_block(target: Optional[dict] = None,
         logger.debug("Imaging: abort on stop failed: %s", exc)
     try:
         if _tel is not None:
-            with _device_lock:
+            with _device_lock, _park_log.commanded(
+                    "imaging_end", f"imaging of {name} ended: {ended}"):
                 _tel.park()
     except Exception as exc:
-        logger.debug("Imaging: park on stop failed: %s", exc)
+        logger.warning("Imaging: park on stop failed: %s", exc)
 
     with _imaging_lock:
         _imaging_state["running"] = False
     logger.info("Imaging: finished on %s", name)
-    _telemetry.event("imaging_finished", severity="info", detail={"target": name})
+    _telemetry.event("imaging_finished", severity="info",
+                     detail={"target": name, "reason": ended[:200]})
 
 
 _imaging_lock = threading.Lock()
@@ -6569,6 +6616,7 @@ def _poll_loop() -> None:
                         arm_state=arm_state, updated_at=_utc_now_iso(),
                     )
                 _mark_link_ok("telescope")
+                _park_log.observe(parked or arm_state == 1)
                 if _tel_connected_prev is False:
                     logger.info("Telescope connection restored")
                 _tel_connected_prev = True
@@ -6892,6 +6940,9 @@ def api_status():
         snapshot = copy.deepcopy(_state)
         gen_at_check = _safety_error_gen
     _add_telescope_age(snapshot)
+    # Issue #384: who last parked or closed the telescope, and why.
+    snapshot["last_park"] = _park_log.latest()
+    snapshot["park_history"] = _park_log.history(5)
     try:
         snapshot["control_lock"] = _control_lock.status(_request_client())
     except InvalidClient:
@@ -7749,6 +7800,7 @@ def api_disconnect():
                 _cover.disconnect()
         except Exception:
             pass
+        _park_log.forget_mount()
         _tel   = None
         _cam   = None
         _cover = None
@@ -7827,13 +7879,17 @@ def api_park():
         wait_s = min(max(wait_s, 0.0), float(_PARK_REPLY_WAIT_MAX_S))
 
     outcome: dict = {}
+    actor = _request_actor()
+    why = str((body if isinstance(body, dict) else {}).get("reason")
+              or "park requested")
 
     def _do():
         with _state_lock:
             _state["telescope"]["busy"] = True
         try:
-            with _device_lock:
+            with _device_lock, _park_log.commanded("request", why, actor) as entry:
                 result = tel.park()
+                entry["result"] = result if isinstance(result, str) else "parked"
                 detail = getattr(tel, "last_park_detail", None)
                 if isinstance(detail, str) and detail:
                     outcome["detail"] = detail
@@ -7924,6 +7980,7 @@ def _goto_open_arm(tel) -> None:
 def _command_arm_telescope(action: str, tel):
     """Open or close a Seestar's arm through ALPACA Unpark and Park."""
     outcome: dict = {}
+    actor = _request_actor()
 
     def _do():
         try:
@@ -7942,7 +7999,11 @@ def _command_arm_telescope(action: str, tel):
                             "the telescope accepted the command but the arm "
                             "did not open. Open it from the Seestar app.")
                 else:
-                    result = tel.park()
+                    with _park_log.commanded("request", "arm close requested",
+                                             actor, action="arm_close") as entry:
+                        result = tel.park()
+                        entry["result"] = (result if isinstance(result, str)
+                                           else "parked")
                     if result == PARK_PARKED and _wait_for_arm(tel, 1):
                         outcome["arm_state"] = 1
                     elif result == PARK_PARKED:
@@ -7995,7 +8056,12 @@ def _command_arm(action: str):
     with _state_lock:
         _state["telescope"]["arm_busy"] = True
     try:
-        (cover.open_cover if action == "open" else cover.close_cover)()
+        if action == "open":
+            cover.open_cover()
+        else:
+            with _park_log.commanded("request", "arm close requested",
+                                     _request_actor(), action="arm_close"):
+                cover.close_cover()
     except Exception as exc:
         logger.error("Arm %s failed: %s", action, exc)
         return jsonify({"error": f"Arm {action} failed: {_cover_failure_reason(exc)}"}), 502
@@ -9337,7 +9403,8 @@ def api_cloud_identity():
 def api_safety():
     if _safety_mgr is None:
         return jsonify({"enabled": False})
-    return jsonify({"enabled": True, **_safety_mgr.status()})
+    return jsonify({"enabled": True, **_safety_mgr.status(),
+                    "last_park": _park_log.latest()})
 
 
 @app.route("/api/safety/reset", methods=["POST"])
@@ -12446,6 +12513,8 @@ def api_standdown_local():
     data = request.get_json(force=True) or {}
     reason = str(data.get("reason") or "local stand-down").strip()[:300]
     _set_stand_down_latch(reason)
+    actor = _request_actor()
+    park_result = None
     # Also cancel any running schedule and best-effort abort+park.
     with _sched_lock:
         was_running = _sched_state["running"]
@@ -12459,10 +12528,14 @@ def api_standdown_local():
         pass
     try:
         if _tel is not None:
-            with _device_lock:
-                _tel.park()
-    except Exception:
-        pass
+            with _device_lock, _park_log.commanded(
+                    "stand_down", reason, actor) as entry:
+                result = _tel.park()
+                park_result = result if isinstance(result, str) else "parked"
+                entry["result"] = park_result
+    except Exception as exc:
+        logger.warning("Park on stand-down failed: %s", exc)
+        park_result = "failed"
     # Persist auto_run_plans=false so cloud plans stay idle across restarts.
     if bool(data.get("disable_auto_run", True)):
         try:
@@ -12477,6 +12550,7 @@ def api_standdown_local():
         "stood_down": True,
         "reason": reason,
         "schedule_was_running": was_running,
+        "park_result": park_result,
     })
 
 
@@ -12913,7 +12987,9 @@ def launch(port: int = 5173) -> None:
         logger.warning("Sleep prevention unavailable: %s", exc)
     _load_history_from_disk()
 
+    _park_log.load()
     _safety_mgr = SafetyManager(config=cfg, on_unsafe=_on_safety_unsafe)
+    _safety_mgr.on_park = _record_safety_park
     _safety_mgr.start()
 
     iw_cfg = cfg.get("image_watcher", {})

@@ -85,6 +85,9 @@ def register(server, agent: AgentClient) -> None:
 
         Telescope and camera connection, safety state and reason, whether
         photometry is running, queued frame count, and commissioning progress.
+        last_park and park_history say who or what parked the telescope or
+        closed the arm, and why; source "external" means this node sent no
+        such command. Read them before guessing why the scope is parked.
         Check telescope.arm_control ("cover", "telescope", or null) and
         arm_state (1 closed, 2 moving, 3 open) before promising arm moves.
         Also the running agent's version, build, app bundle, executable path
@@ -164,7 +167,11 @@ def register(server, agent: AgentClient) -> None:
 
     @server.tool(annotations=READ_ONLY)
     def node_safety() -> dict:
-        """Current safety verdict and why: sun position, weather, horizon mask."""
+        """Current safety verdict and why: sun position, weather, horizon mask.
+
+        last_park says who or what last parked the telescope, and why; it
+        stays after the safety stop that caused it has cleared.
+        """
         return agent.get("/api/safety")
 
     @server.tool(annotations=READ_ONLY)
