@@ -9528,12 +9528,39 @@ def api_photometry_queue_clear():
     return jsonify(out)
 
 
+def _enqueue_object_conflict(fits_path: str, *names: str) -> str:
+    """The frame's OBJECT when it names a different star than *names*, else "".
+
+    Issue #387: an enqueue override replaces OBJECT in the measurement, so a
+    wrong name reports one star's brightness as another's. An empty or
+    ``Manual …`` OBJECT names no star and takes the caller's (issue #89).
+    """
+    def _key(value: str) -> str:
+        return "".join(c for c in value.casefold() if c.isalnum())
+
+    try:
+        from astropy.io import fits as _fits
+        with _fits.open(fits_path, memmap=False,
+                        ignore_missing_simple=True) as hdul:
+            obj = str(hdul[0].header.get("OBJECT", "")).strip()
+    except Exception:
+        return ""  # unreadable: the pipeline rejects it without measuring
+    wanted = {_key(n) for n in names if n}
+    if (not wanted or not _key(obj) or obj.casefold().startswith("manual")
+            or _key(obj) in wanted):
+        return ""
+    return obj
+
+
 @app.route("/api/photometry/enqueue", methods=["POST"])
 def api_photometry_enqueue():
     """Enqueue a FITS path (typically under fits_export/) for photometry.
 
     Manual frames are written to fits_export/ while the Seestar watcher looks
     at MyWorks — this MCP/API path feeds them into the queue (issue #70).
+
+    A ``target_name`` / ``auid`` that differs from a star named in OBJECT is
+    refused unless ``allow_object_mismatch`` is true (issue #387).
     """
     data = request.get_json(force=True, silent=True) or {}
     raw = str(data.get("path") or data.get("fits_path") or "").strip()
@@ -9619,6 +9646,24 @@ def api_photometry_enqueue():
             ),
             "night": night,
             "tonight": tonight,
+        }), 409
+    header_object = _enqueue_object_conflict(abs_path, override, override_auid)
+    if header_object and data.get("allow_object_mismatch") is not True:
+        logger.warning(
+            "Refusing photometry enqueue of %s as %r: FITS OBJECT=%r (issue #387)",
+            abs_path, override, header_object,
+        )
+        return jsonify({
+            "ok": False,
+            "status": "refused_object_mismatch",
+            "error": (
+                f"this file's OBJECT is {header_object!r}, not {override!r}. "
+                "Check the path and name. Leave the name off to measure it as "
+                f"{header_object!r}, or send allow_object_mismatch=true if both "
+                "are the same star"
+            ),
+            "object": header_object,
+            "path": abs_path,
         }), 409
     enq_status = _enqueue_photometry(
         abs_path,

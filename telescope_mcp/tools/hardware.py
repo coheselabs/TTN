@@ -184,6 +184,7 @@ def register(server, agent: AgentClient) -> None:
         path: str,
         target_name: str = "",
         auid: str = "",
+        allow_object_mismatch: bool = False,
     ) -> dict:
         """Enqueue a FITS file (e.g. under fits_export/) for photometry.
 
@@ -193,6 +194,10 @@ def register(server, agent: AgentClient) -> None:
         Pass ``target_name`` (e.g. ``SS Cyg``) or ``auid`` (e.g. ``000-BCP-220``)
         when FITS OBJECT is still ``Manual RA …`` so VSP gets a real star id
         (issue #89).
+
+        A name that differs from a star already in FITS OBJECT is refused, so
+        one star is not reported as another. Set ``allow_object_mismatch``
+        only after confirming both are the same star (an alias or its AUID).
         """
         body: dict = {"path": path}
         tn = (target_name or "").strip()
@@ -201,6 +206,8 @@ def register(server, agent: AgentClient) -> None:
             body["target_name"] = tn
         elif au:
             body["auid"] = au
+        if allow_object_mismatch:
+            body["allow_object_mismatch"] = True
         return agent.post("/api/photometry/enqueue", body, timeout=30.0)
 
     @server.tool(annotations=READ_ONLY)
