@@ -87,6 +87,9 @@ _keychain_ui_disabled: bool = False
 # unreadable recovery token is reported separately and never means signed out.
 API_KEY_ACCOUNT = "cloud-api-key"
 RECOVERY_TOKEN_ACCOUNT = "cloud-recovery-token"
+AAVSO_USERNAME_ACCOUNT = "aavso-username"
+AAVSO_PASSWORD_ACCOUNT = "aavso-password"
+AAVSO_SESSION_COOKIE_ACCOUNT = "aavso-session-cookie"
 
 
 def service_name() -> str:
@@ -439,3 +442,78 @@ def status_snapshot() -> dict:
         "credential_store_read_denied": _read_denied,
         "credential_store_problem": read_problem(),
     }
+
+def get_aavso_credentials() -> dict:
+    """Load saved AAVSO sign-in secrets from the node's encrypted file.
+
+    Reads only the local encrypted file (never the macOS keychain), so this
+    never raises a password dialog. Missing or empty values are omitted.
+    """
+    out: dict = {}
+    for key, account in (
+        ("username", AAVSO_USERNAME_ACCOUNT),
+        ("password", AAVSO_PASSWORD_ACCOUNT),
+        ("session_cookie", AAVSO_SESSION_COOKIE_ACCOUNT),
+    ):
+        val = _file_get(account)
+        if val and val.strip():
+            out[key] = val.strip()
+    return out
+
+
+def set_aavso_credentials(
+    *,
+    username: str = "",
+    password: str = "",
+    session_cookie: str = "",
+) -> None:
+    """Persist AAVSO sign-in secrets in the node's mode-0600 encrypted file.
+
+    Secrets are never written to config.yaml. Passing username+password clears
+    any stale session_cookie unless session_cookie is also given, and passing
+    only session_cookie leaves username/password cleared so preflight and
+    uploads use the new browser session.
+    """
+    u = str(username or "").strip()
+    p = str(password or "").strip()
+    c = str(session_cookie or "").strip()
+    with _lock:
+        data = _read_file_store()
+        if u and p:
+            data[AAVSO_USERNAME_ACCOUNT] = u
+            data[AAVSO_PASSWORD_ACCOUNT] = p
+            if c:
+                data[AAVSO_SESSION_COOKIE_ACCOUNT] = c
+            else:
+                data.pop(AAVSO_SESSION_COOKIE_ACCOUNT, None)
+        elif c:
+            data[AAVSO_SESSION_COOKIE_ACCOUNT] = c
+            data.pop(AAVSO_USERNAME_ACCOUNT, None)
+            data.pop(AAVSO_PASSWORD_ACCOUNT, None)
+        else:
+            raise ValueError("Provide either username and password, or session_cookie")
+        _write_file_store(data)
+    _set_backend("encrypted_file")
+
+
+def clear_aavso_credentials() -> None:
+    """Remove any saved AAVSO sign-in secrets from the encrypted file."""
+    with _lock:
+        data = _read_file_store()
+        changed = False
+        for account in (
+            AAVSO_USERNAME_ACCOUNT,
+            AAVSO_PASSWORD_ACCOUNT,
+            AAVSO_SESSION_COOKIE_ACCOUNT,
+        ):
+            if account in data:
+                del data[account]
+                changed = True
+        if changed:
+            if data:
+                _write_file_store(data)
+            elif _STORE_PATH.exists():
+                try:
+                    _STORE_PATH.unlink()
+                except OSError:
+                    pass

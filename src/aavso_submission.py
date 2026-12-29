@@ -82,10 +82,11 @@ def preflight(config: dict, *, cloud_connected: bool = False) -> dict:
     if not isinstance(aavso_cfg, dict):
         aavso_cfg = {}
 
-    observer_code = str(aavso_cfg.get("observer_code") or "").strip()
-    username = str(expand_env(aavso_cfg.get("username", "")) or "").strip()
-    password = str(expand_env(aavso_cfg.get("password", "")) or "").strip()
-    session_cookie = str(expand_env(aavso_cfg.get("session_cookie", "")) or "").strip()
+    resolved_aavso = aavso_webobs.resolve_aavso_credentials(aavso_cfg)
+    observer_code = str(resolved_aavso.get("observer_code") or "").strip()
+    username = str(expand_env(resolved_aavso.get("username", "")) or "").strip()
+    password = str(expand_env(resolved_aavso.get("password", "")) or "").strip()
+    session_cookie = str(expand_env(resolved_aavso.get("session_cookie", "")) or "").strip()
     signed_in = bool((username and password) or session_cookie)
     dry_run = bool(aavso_cfg.get("dry_run", False))
     cloud_enabled = bool((config.get("cloud") or {}).get("enabled", False))
@@ -132,9 +133,9 @@ def preflight(config: dict, *, cloud_connected: bool = False) -> dict:
         )
     else:
         how = (
-            "Set aavso.observer_code to your AAVSO OBSCODE, set aavso.username and "
-            "aavso.password (or export AAVSO_USERNAME / AAVSO_PASSWORD) or export "
-            "AAVSO_SESSION_COOKIE from a signed-in browser, and set "
+            "Open the Telescope Net app (http://127.0.0.1:5173/aavso/signin) to "
+            "sign in to AAVSO, or set aavso.observer_code, aavso.username / "
+            "aavso.password (AAVSO_USERNAME / AAVSO_PASSWORD), and "
             "aavso.dry_run: false in config.yaml — then accept or start again."
         )
     if problems:
@@ -170,7 +171,7 @@ def submit(measurement: dict, config: dict) -> dict:
     Never raises — returns a result dict with status="error" on failure so the
     caller can continue processing additional observations.
     """
-    aavso_cfg     = config.get("aavso", {})
+    aavso_cfg     = aavso_webobs.resolve_aavso_credentials(config.get("aavso", {}))
     observer_code = aavso_cfg.get("observer_code", "").upper().strip()
     username      = expand_env(aavso_cfg.get("username", ""))
     password      = expand_env(aavso_cfg.get("password", ""))

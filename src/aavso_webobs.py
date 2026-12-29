@@ -60,7 +60,7 @@ _LEGACY_SUBMIT_PATH = "/apps/webobs/submit"
 
 # A response is a sign-in page when it came from one of these paths, or when it
 # renders a password field and no file field.
-_LOGIN_URL_MARKERS = ("/accounts/login", "/accounts/auth0", "/authorize")
+_LOGIN_URL_MARKERS = ("/accounts/login", "/accounts/auth0", "/authorize", "/u/login")
 
 # AAVSO's own wording on success: "Thanks! N observation(s) were uploaded
 # successfully."  A count alone is not enough: the preview page says "Review N
@@ -534,6 +534,34 @@ def submission_url(aavso_cfg: dict) -> str:
     return url
 
 
+def resolve_aavso_credentials(aavso_cfg: dict = None) -> dict:
+    """Return a copy of *aavso_cfg* with encrypted-store fallback credentials.
+
+    Explicit values in *aavso_cfg* (including expanded env vars) always win.
+    When neither a session cookie nor a username+password pair is present in
+    *aavso_cfg*, any credentials saved through the in-app AAVSO sign-in
+    (``src.credential_store``) are filled in. Never mutates *aavso_cfg*.
+    """
+    cfg = dict(aavso_cfg or {})
+    username = str(expand_env(cfg.get("username")) or "").strip()
+    password = str(expand_env(cfg.get("password")) or "").strip()
+    cookie = str(expand_env(cfg.get("session_cookie")) or "").strip()
+    if not cookie and not (username and password):
+        try:
+            from src import credential_store
+            stored = credential_store.get_aavso_credentials()
+        except Exception:
+            stored = {}
+        if stored:
+            if not cookie and stored.get("session_cookie"):
+                cfg["session_cookie"] = stored["session_cookie"]
+            if not username and stored.get("username"):
+                cfg["username"] = stored["username"]
+            if not password and stored.get("password"):
+                cfg["password"] = stored["password"]
+    return cfg
+
+
 def build_session(aavso_cfg: dict = None):
     """A requests.Session carrying the configured WebObs cookie, if any.
 
@@ -546,7 +574,7 @@ def build_session(aavso_cfg: dict = None):
     """
     import requests
 
-    cfg = aavso_cfg or {}
+    cfg = resolve_aavso_credentials(aavso_cfg)
     session = requests.Session()
     session.headers.update({
         "User-Agent": "The Telescope Net Node (AAVSO WebObs 2.0 uploader)",
@@ -627,9 +655,37 @@ def _page_shows_captcha(resp) -> bool:
         text, re.IGNORECASE))
 
 
+def _auth0_error_message(resp) -> str:
+    """Visible server-side error banner on an Auth0 Universal Login page.
+
+    Auth0 ships hidden client-side validation templates (``aria-error-check``)
+    inside every page; this skips those and reads only rendered server error
+    elements (``error-element-*``, ``prompt-alert``, ``ulp-input-error-message``).
+    """
+    text = getattr(resp, "text", "") or ""
+    if not text:
+        return ""
+    pat = (
+        r"""<[^>]*(?:id=["'](?:error-element-[^"']+|prompt-alert)["']|"""
+        r"""class=["'][^"']*ulp-input-error-message[^"']*["'])[^>]*>(.*?)</(?:span|div|p)>"""
+    )
+    found: List[str] = []
+    for match in re.finditer(pat, text, re.IGNORECASE | re.DOTALL):
+        snippet = match.group(0)
+        if "aria-error-check" in snippet.lower():
+            continue
+        plain = _visible_text(match.group(1)).strip()
+        if plain and plain not in found:
+            found.append(plain)
+    return "; ".join(found)[:200]
+
+
 def _sign_in(session, resp, username: str, password: str, timeout: float,
              app_url: str = SUBMIT_URL, stop: Optional[list] = None):
     """Walk the login pages, filling credentials where a form asks for them.
+
+    Supports both single-page (email + password together) and two-step
+    identifier-first (email page, then password page) Auth0 Universal Login.
 
     Returns the page that got us back into the application, or None when the
     chain stopped somewhere this module cannot answer (Auth0 challenge, MFA).
@@ -638,6 +694,7 @@ def _sign_in(session, resp, username: str, password: str, timeout: float,
     """
     if stop is None:
         stop = []
+    identifier_sent = False
     password_sent = False
     last = resp
     for _ in range(_MAX_LOGIN_HOPS):
@@ -657,15 +714,40 @@ def _sign_in(session, resp, username: str, password: str, timeout: float,
                 stop.append(f"the sign-in at {_where(resp)} asked for a captcha, "
                             "which only a person in a browser can answer")
             else:
-                stop.append(f"the sign-in form at {_where(resp)} was shown again "
-                            "after the password was sent (refused credentials, "
-                            "or a check this node cannot answer)")
+                auth0_err = _auth0_error_message(resp)
+                if auth0_err:
+                    stop.append(
+                        f"the sign-in form at {_where(resp)} was shown again "
+                        f"after the password was sent ({auth0_err})"
+                    )
+                else:
+                    stop.append(f"the sign-in form at {_where(resp)} was shown again "
+                                "after the password was sent (refused credentials, "
+                                "or a check this node cannot answer)")
+            return None
+        user_fields = _username_fields(form)
+        if not form.has_password and user_fields and identifier_sent:
+            if _page_shows_captcha(resp):
+                stop.append(f"the sign-in at {_where(resp)} asked for a captcha, "
+                            "which only a person in a browser can answer")
+            else:
+                auth0_err = _auth0_error_message(resp)
+                detail = f" ({auth0_err})" if auth0_err else ""
+                stop.append(
+                    f"the sign-in form at {_where(resp)} was shown again "
+                    f"after the username was sent{detail}"
+                )
             return None
         data = form.payload()
         if form.has_password:
             password_sent = True
-            data = _fill(data, _username_fields(form), username)
+            if user_fields:
+                data = _fill(data, user_fields, username)
             data = _fill(data, _password_fields(form), password)
+        elif user_fields:
+            # Two-step Auth0 identifier-first login: fill username/email first.
+            identifier_sent = True
+            data = _fill(data, user_fields, username)
         logger.info("AAVSO sign-in: POST %s", form.action)
         try:
             resp = session.post(form.action, data=data, timeout=timeout,
@@ -772,6 +854,48 @@ def _classify(resp) -> Result:
                   http_status=status_code, response_text=text)
 
 
+_SIGNED_IN_OBSCODE_PATTERNS = (
+    re.compile(r"""(?:observer\s*code|obscode)\s*[:=]\s*</?[^>]*>\s*([A-Za-z0-9]{2,10})\b""", re.IGNORECASE),
+    re.compile(r"""(?:observer\s*code|obscode)\s*[:=]\s*([A-Za-z0-9]{2,10})\b""", re.IGNORECASE),
+    re.compile(r"""name=["'](?:obs_?code|observer_code)["'][^>]*value=["']([A-Za-z0-9]{2,10})["']""", re.IGNORECASE),
+    re.compile(r"""value=["']([A-Za-z0-9]{2,10})["'][^>]*name=["'](?:obs_?code|observer_code)["']""", re.IGNORECASE),
+    re.compile(r"""data-obs(?:erver)?-?code=["']([A-Za-z0-9]{2,10})["']""", re.IGNORECASE),
+)
+
+
+def _signed_in_observer_code(html: str) -> Optional[str]:
+    """Extract an explicitly labeled AAVSO observer code from a WebObs page, or None."""
+    if not html:
+        return None
+    for pat in _SIGNED_IN_OBSCODE_PATTERNS:
+        m = pat.search(html)
+        if m:
+            code = m.group(1).strip().upper()
+            if code and code not in ('NONE', 'NULL', 'NA', 'OBSCODE'):
+                return code
+    return None
+
+
+def _check_observer_code_mismatch(page, aavso_cfg: dict) -> Optional[Result]:
+    """Refuse to proceed if the signed-in WebObs page shows a different OBSCODE."""
+    expected = str((aavso_cfg or {}).get("observer_code") or "").strip().upper()
+    if not expected:
+        return None
+    found = _signed_in_observer_code(getattr(page, "text", "") or "")
+    if found and found != expected:
+        return Result(
+            "error",
+            message=(
+                f"WebObs 2.0 account mismatch: signed-in AAVSO account is "
+                f"observer code {found}, but this node is configured for "
+                f"{expected} — sign in to the {expected} AAVSO account "
+                "before submitting"
+            ),
+            http_status=getattr(page, "status_code", None),
+            response_text=getattr(page, "text", "") or "",
+        )
+    return None
+
 def _open_submission_page(session, url: str, username: str, password: str,
                           timeout: float):
     """GET the submission page, signing in if asked. (page, None) or (None, Result)."""
@@ -832,7 +956,7 @@ def check_access(aavso_cfg: dict = None, *, session=None) -> Result:
     Status "ready" means a batch could be attempted now. It does not show that
     AAVSO would accept one. Never raises.
     """
-    cfg = aavso_cfg or {}
+    cfg = resolve_aavso_credentials(aavso_cfg)
     owns_session = session is None
     try:
         url = submission_url(cfg)
@@ -844,6 +968,9 @@ def check_access(aavso_cfg: dict = None, *, session=None) -> Result:
             float(cfg.get("timeout_seconds") or 60))
         if failure is not None:
             return failure
+        mismatch = _check_observer_code_mismatch(page, cfg)
+        if mismatch is not None:
+            return mismatch
         return Result("ready", message="signed in and found the upload form",
                       http_status=getattr(page, "status_code", None),
                       response_text=getattr(page, "text", "") or "")
@@ -863,7 +990,7 @@ def find_delivered(expected: Sequence[Expected], aavso_cfg: dict = None, *,
 
     None when the list could not be read. Never raises.
     """
-    cfg = aavso_cfg or {}
+    cfg = resolve_aavso_credentials(aavso_cfg)
     owns_session = session is None
     try:
         url = submission_url(cfg)
@@ -940,7 +1067,7 @@ def submit(text: str, filename: str, aavso_cfg: dict = None, *,
     """
     import requests
 
-    cfg = aavso_cfg or {}
+    cfg = resolve_aavso_credentials(aavso_cfg)
     timeout = float(timeout or cfg.get("timeout_seconds") or 60)
     auto_confirm = cfg.get("auto_confirm", True)
     username = str(expand_env(cfg.get("username")) or "").strip()
@@ -953,6 +1080,9 @@ def submit(text: str, filename: str, aavso_cfg: dict = None, *,
         page, failure = _open_submission_page(session, url, username, password, timeout)
         if failure is not None:
             return failure
+        mismatch = _check_observer_code_mismatch(page, cfg)
+        if mismatch is not None:
+            return mismatch
         form = _find_upload_form(parse_forms(getattr(page, "text", "") or "",
                                              getattr(page, "url", "") or url))
 

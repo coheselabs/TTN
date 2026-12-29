@@ -10022,7 +10022,8 @@ def _aavso_user_advice(status: str, raw: str) -> Optional[str]:
     if status == "skipped" and raw.startswith("credentials not configured"):
         return ("The measurement was not sent because no AAVSO sign-in is set "
                 "up on this telescope's computer. " + saved +
-                "An AAVSO sign-in has to be set up before it can be sent.")
+                "Open the Telescope Net app to sign in to AAVSO "
+                "(never share your AAVSO password in chat).")
     unsure = ("AAVSO did not confirm the measurement, so it may or may not "
               "have arrived. " + saved + "Check your observations on the "
               "AAVSO website, or ask the Telescope Net team, before sending "
@@ -10037,9 +10038,9 @@ def _aavso_user_advice(status: str, raw: str) -> Optional[str]:
     if any(s in raw for s in ("sign-in did not complete", "not signed in",
                               "session expired")):
         return ("The telescope's computer could not sign in to AAVSO, so the "
-                "measurement was not sent. " + saved + "There is nothing you "
-                "need to do tonight. Trying again may not work until the AAVSO "
-                "sign-in is fixed; you can report this to the Telescope Net team.")
+                "measurement was not sent. " + saved + "Open the Telescope Net "
+                "app to sign in to AAVSO (never share your AAVSO password in "
+                "chat), or report this to the Telescope Net team.")
     if "upload timed out" in raw or "confirm timed out" in raw or (
             raw.startswith("unrecognised webobs")):
         return unsure
@@ -10137,7 +10138,160 @@ def api_aavso_check():
         "http_status": result.http_status,
         "message": message,
         "uploaded": False,
+        "signin_url": "/aavso/signin",
     })
+
+
+_AAVSO_OBSCODE_RE = re.compile(r"^[A-Za-z0-9]{1,10}$")
+
+_AAVSO_SIGNIN_HTML = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Telescope Net — AAVSO Sign-In</title>
+<style>
+body{margin:0;padding:32px 16px;background:#070c19;color:#f2f5ff;font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+.card{max-width:480px;margin:0 auto;padding:28px;border:1px solid rgba(215,228,255,.15);border-radius:12px;background:#0d1529}
+h1{margin:0 0 8px;font-size:20px}p.sub{margin:0 0 20px;color:rgba(242,245,255,.7);font-size:14px}
+label{display:block;margin:14px 0 6px;font-size:13px;font-weight:600;color:rgba(242,245,255,.85)}
+input,textarea{width:100%;box-sizing:border-box;padding:10px 12px;border-radius:8px;border:1px solid rgba(215,228,255,.2);background:#070c19;color:#f2f5ff;font:inherit}
+.row{display:flex;gap:10px;margin-top:20px;flex-wrap:wrap}
+button{padding:10px 16px;border-radius:8px;border:0;font:600 14px inherit;cursor:pointer}
+.primary{background:#8fd9ff;color:#04121c}.secondary{background:rgba(215,228,255,.12);color:#f2f5ff}
+.danger{background:#ff6b6b;color:#1a0505;margin-left:auto}
+.msg{margin-top:16px;padding:10px 12px;border-radius:8px;font-size:13px;display:none}
+.msg.ok{display:block;background:rgba(76,217,100,.15);border:1px solid rgba(76,217,100,.4);color:#b7f7c4}
+.msg.err{display:block;background:rgba(255,107,107,.15);border:1px solid rgba(255,107,107,.4);color:#ffc1c1}
+details{margin-top:16px;border-top:1px solid rgba(215,228,255,.12);padding-top:12px}
+summary{cursor:pointer;font-size:13px;color:rgba(242,245,255,.75)}
+</style></head><body><div class="card">
+<h1>AAVSO Sign-In</h1>
+<p class="sub">Credentials are verified with AAVSO and stored encrypted on this computer (never written to config.yaml and never shared with chat assistants).</p>
+<form id="f">
+<label for="obscode">AAVSO Observer Code (e.g. EGBA)</label>
+<input id="obscode" name="observer_code" autocomplete="off" placeholder="Optional — leave blank to keep current">
+<label for="user">AAVSO Email or Username</label>
+<input id="user" name="username" autocomplete="username" placeholder="you@example.com">
+<label for="pass">AAVSO Password</label>
+<input id="pass" name="password" type="password" autocomplete="current-password">
+<details><summary>Browser challenge fallback (optional session cookie)</summary>
+<label for="cookie">Signed-in apps.aavso.org Cookie Header</label>
+<textarea id="cookie" name="session_cookie" rows="2" placeholder="sessionid=...; csrftoken=..."></textarea>
+</details>
+<div class="row">
+<button type="submit" class="primary">Sign In &amp; Verify</button>
+<button type="button" class="secondary" id="signout">Sign Out</button>
+<button type="button" class="danger" id="park">Park &amp; Stop Tracking</button>
+</div></form>
+<div id="msg" class="msg"></div>
+</div><script>
+const msg=document.getElementById("msg");
+function show(t,ok){msg.textContent=t;msg.className="msg "+(ok?"ok":"err");}
+document.getElementById("f").addEventListener("submit",async e=>{e.preventDefault();show("Verifying with AAVSO...",true);
+const body={observer_code:document.getElementById("obscode").value.trim(),username:document.getElementById("user").value.trim(),password:document.getElementById("pass").value,session_cookie:document.getElementById("cookie").value.trim(),verify:true};
+try{const r=await fetch("/api/aavso/signin",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+const d=await r.json();show(d.message||d.error||(d.ok?"Signed in":"Sign-in failed"),!!d.ok);if(d.ok){document.getElementById("pass").value="";document.getElementById("cookie").value="";}}
+catch(err){show("Request failed: "+err,false);}});
+document.getElementById("signout").addEventListener("click",async()=>{
+const r=await fetch("/api/aavso/signout",{method:"POST"});const d=await r.json();show(d.message||"Signed out",!!d.ok);});
+document.getElementById("park").addEventListener("click",async()=>{show("Parking telescope...",true);
+const r=await fetch("/api/telescope/park",{method:"POST"});const d=await r.json();show(d.message||d.error||(r.ok?"Telescope parked":"Park failed"),r.ok);});
+</script></body></html>"""
+
+
+def _is_localhost_request() -> bool:
+    return request.remote_addr in ("127.0.0.1", "::1", "localhost")
+
+
+@app.route("/aavso/signin", methods=["GET"])
+def page_aavso_signin():
+    """Local-only in-app AAVSO sign-in page (issue #385)."""
+    if not _is_localhost_request():
+        return jsonify({"error": "local only"}), 403
+    return Response(_AAVSO_SIGNIN_HTML, mimetype="text/html")
+
+
+@app.route("/api/aavso/signin", methods=["POST"])
+def api_aavso_signin():
+    """Verify and store AAVSO credentials locally in the encrypted store (#385).
+
+    Localhost only and intentionally NOT exposed as an MCP tool so a chat
+    assistant never handles or asks for the owner's AAVSO password.
+    Secrets are stored in src.credential_store (mode 0600 encrypted file),
+    never in config.yaml, and never logged or echoed in responses.
+    """
+    if not _is_localhost_request():
+        return jsonify({"error": "local only"}), 403
+    body = request.get_json(force=True, silent=True) or {}
+    observer_code = str(body.get("observer_code") or "").upper().strip()
+    username = str(body.get("username") or "").strip()
+    password = str(body.get("password") or "").strip()
+    session_cookie = str(body.get("session_cookie") or "").strip()
+    verify = bool(body.get("verify", True))
+
+    if observer_code and not _AAVSO_OBSCODE_RE.match(observer_code):
+        return jsonify({"ok": False, "error": "observer_code must be 1-10 letters or digits"}), 400
+    if not session_cookie and not (username and password):
+        return jsonify({
+            "ok": False,
+            "error": "Enter your AAVSO email/username and password, or a browser session cookie.",
+        }), 400
+
+    cfg = _load_config()
+    test_cfg = dict(cfg.get("aavso") or {})
+    if session_cookie:
+        test_cfg["session_cookie"] = session_cookie
+        test_cfg.pop("username", None)
+        test_cfg.pop("password", None)
+    else:
+        test_cfg["username"] = username
+        test_cfg["password"] = password
+        test_cfg.pop("session_cookie", None)
+
+    if verify:
+        from src import aavso_webobs
+        check = aavso_webobs.check_access(test_cfg)
+        if check.status != "ready":
+            reason = _aavso_safe_reason(check.message) or "AAVSO sign-in did not complete"
+            return jsonify({
+                "ok": False,
+                "sign_in_working": False,
+                "http_status": check.http_status,
+                "message": f"AAVSO sign-in failed: {reason}",
+            }), 401
+
+    from src import credential_store
+    try:
+        credential_store.set_aavso_credentials(
+            username=username, password=password, session_cookie=session_cookie,
+        )
+    except Exception as exc:
+        logger.error("Could not save AAVSO credentials to encrypted store: %s", exc)
+        return jsonify({"ok": False, "error": "Could not save AAVSO credentials"}), 500
+
+    if observer_code:
+        try:
+            from src.config_patch import apply_config_patch, CONFIG_PATH
+            if CONFIG_PATH.exists():
+                apply_config_patch({"aavso": {"observer_code": observer_code}})
+        except Exception as exc:
+            logger.warning("Saved AAVSO credentials but could not update observer_code: %s", exc)
+
+    return jsonify({
+        "ok": True,
+        "sign_in_working": True if verify else None,
+        "observer_code": observer_code or str((cfg.get("aavso") or {}).get("observer_code") or "").upper().strip() or None,
+        "message": "Signed in to AAVSO and saved credentials securely on this computer.",
+    })
+
+
+@app.route("/api/aavso/signout", methods=["POST"])
+def api_aavso_signout():
+    """Remove saved AAVSO credentials from the local encrypted store (#385)."""
+    if not _is_localhost_request():
+        return jsonify({"error": "local only"}), 403
+    from src import credential_store
+    credential_store.clear_aavso_credentials()
+    return jsonify({"ok": True, "message": "Removed saved AAVSO credentials from this computer."})
 
 
 @app.route("/api/aavso/submit", methods=["POST"])
