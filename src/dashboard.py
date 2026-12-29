@@ -8366,9 +8366,10 @@ def api_tracking():
         site_time = _sync_mount_site_time("tracking_on")
         # Issue #338: tracking is on, but say so if it will point wrong, or
         # (#261) if the clock could not be read back at all.
-        if site_time and site_time.get("clock_corrected") is not True and (
+        if isinstance(site_time, dict) and (
                 site_time.get("clock_corrected") is False
-                or site_time.get("warning")):
+                or (site_time.get("clock_corrected") is None
+                    and site_time.get("warning"))):
             body["clock_corrected"] = site_time.get("clock_corrected")
             body["clock_offset_s"] = site_time.get("clock_offset_s")
             body["warning"] = site_time.get("warning") or (
