@@ -1188,13 +1188,13 @@ def _purge_stale_photometry_jobs(context: str = "enqueue") -> list[dict]:
 # Old HD 209458 b frames failed every attempt (VSP HTTP 400, same-file export
 # no-op) yet kept coming back and holding queue slots. A frame that has failed
 # _PHOT_MAX_ATTEMPTS times is refused (and purged from the queue) until the
-# dead letter ages out after queue_max_age_hours or an operator clears it
-# (POST /api/photometry/queue/clear, MCP). No filesystem access here: the key
-# is only compared, never opened.
+# dead letter ages out after queue_max_age_hours, the file changes on disk, or
+# an operator clears it (POST /api/photometry/queue/clear, MCP). The key is
+# only compared and stat()ed, never opened.
 _PHOT_MAX_ATTEMPTS = 2
 _PHOT_DEAD_LETTER_MAX = 200
 _phot_failures_lock = threading.Lock()
-_phot_failures: dict[str, dict] = {}   # realpath -> {count, reason, file, at}
+_phot_failures: dict[str, dict] = {}   # realpath -> {count, reason, file, at, sig}
 
 
 def _phot_key(fits_path: str) -> str:
@@ -1202,6 +1202,15 @@ def _phot_key(fits_path: str) -> str:
         return os.path.realpath(fits_path)
     except Exception:
         return str(fits_path)
+
+
+def _phot_file_signature(path: str) -> tuple | None:
+    """(mtime_ns, size) of a failed frame, to notice that it has been fixed."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return st.st_mtime_ns, st.st_size
 
 
 def _record_photometry_outcome(fits_path: str, ok: bool, reason: str | None) -> None:
@@ -1216,6 +1225,8 @@ def _record_photometry_outcome(fits_path: str, ok: bool, reason: str | None) -> 
         rec["count"] = int(rec.get("count", 0)) + 1
         rec["reason"] = reason
         rec["at"] = time.time()
+        # Taken after the run, which may itself have written to the file.
+        rec["sig"] = _phot_file_signature(key)
         _phot_failures[key] = rec
         if len(_phot_failures) > _PHOT_DEAD_LETTER_MAX:
             oldest = sorted(_phot_failures.items(), key=lambda kv: kv[1].get("at", 0))
@@ -1241,6 +1252,10 @@ def _photometry_dead_lettered(key: str) -> dict | None:
             return None
         if max_age_s > 0 and time.time() - float(rec.get("at") or 0) > max_age_s:
             _phot_failures.pop(key, None)   # aged out → one more chance
+            return None
+        sig = _phot_file_signature(key)
+        if sig is not None and sig != rec.get("sig"):
+            _phot_failures.pop(key, None)   # the FITS changed (issue #383)
             return None
         if int(rec.get("count", 0)) < _PHOT_MAX_ATTEMPTS:
             return None
