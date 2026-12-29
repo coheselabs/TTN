@@ -314,6 +314,7 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
     _cfg_names = {str(tgt_cfg.get(k) or "").strip().casefold()
                   for k in ("name", "auid")} - {""}
     _hdr_obj = target_name.strip()
+    _file_obj = _target_name_from_filename(fits_path)
     if (_cfg_names and not tgt_cfg.get("_explicit") and _hdr_obj
             and not _hdr_obj.casefold().startswith("manual")
             and _hdr_obj.casefold() not in _cfg_names):
@@ -321,6 +322,17 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
             "Ignoring stale config photometry.target %r: FITS OBJECT=%r (issue #193)",
             tgt_cfg.get("name") or tgt_cfg.get("auid"), _hdr_obj)
         tgt_cfg = {}
+    elif (_cfg_names and not tgt_cfg.get("_explicit") and _file_obj
+          and _file_obj.casefold() not in _cfg_names):
+        # Filename explicitly names a different star (e.g. R Tri_01_... while
+        # config.yaml still holds RX And) — never attribute it to the stale
+        # standing target (issue #387).
+        logger.warning(
+            "Ignoring stale config photometry.target %r: filename %r names %r (issue #387)",
+            tgt_cfg.get("name") or tgt_cfg.get("auid"), os.path.basename(fits_path), _file_obj)
+        tgt_cfg = {}
+        if not _hdr_obj or _hdr_obj.casefold().startswith("manual"):
+            target_name = _file_obj
     elif (_cfg_names and not tgt_cfg.get("_explicit")
           and _hdr_obj.casefold() not in _cfg_names):
         # A placeholder OBJECT ("Manual RA 23.7322h") pointed far from the
@@ -1445,6 +1457,29 @@ def _mark_solved_wcs_source(fits_path: str, source: str) -> None:
 
 _STANDING_TARGET_MAX_SEP_DEG = 10.0
 
+
+_FITS_TARGET_PREFIX_RE = re.compile(
+    r"^(.+?)(?:_\d{2}_|_coadd\d+_|_recenter_retry_)", re.IGNORECASE
+)
+
+
+def _target_name_from_filename(fits_path: str) -> str:
+    """Extract a real target name prefix from a NodeAgent FITS filename, else "".
+
+    e.g. ``R Tri_01_fc7b3386f1_1798248960863290000.fits`` -> ``"R Tri"``.
+    Ignores generic prefixes like ``Manual ...`` or ``stack`` (issue #387).
+    """
+    base = os.path.basename(str(fits_path or ""))
+    m = _FITS_TARGET_PREFIX_RE.match(base)
+    if not m:
+        return ""
+    cand = m.group(1).replace("_", " ").strip()
+    if not cand:
+        return ""
+    low = cand.casefold()
+    if low.startswith("manual") or low in ("stack", "image", "frame", "light", "unknown"):
+        return ""
+    return cand
 
 def _standing_target_separation(tgt_cfg: dict, header_ra, header_dec) -> Optional[float]:
     """Degrees between a config target and a frame's RA/DEC headers, or None."""
