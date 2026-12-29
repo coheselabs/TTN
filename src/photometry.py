@@ -368,6 +368,19 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
                                 "no OBJECT in FITS header and no config target",
                                 fits_path)
     if ra_deg is None or dec_deg is None:
+        # Fallback 1: WCS reference coordinates already in the FITS header (#383).
+        ra_deg = _coord(header.get("CRVAL1")) if ra_deg is None else ra_deg
+        dec_deg = _coord(header.get("CRVAL2")) if dec_deg is None else dec_deg
+    if (ra_deg is None or dec_deg is None) and header.get("OBJCTRA") and header.get("OBJCTDEC"):
+        # Fallback 2: sexagesimal or numeric OBJCTRA/OBJCTDEC cards.
+        try:
+            from astropy.coordinates import SkyCoord
+            import astropy.units as u
+            sc = SkyCoord(str(header["OBJCTRA"]), str(header["OBJCTDEC"]), unit=(u.hourangle, u.deg))
+            ra_deg, dec_deg = float(sc.ra.deg), float(sc.dec.deg)
+        except Exception:
+            pass
+    if ra_deg is None or dec_deg is None:
         logger.warning("No RA/Dec for target '%s' — skipping", target_name)
         return None, _rejection("target", "no_target_coords",
                                 "no RA/Dec in FITS header or config",

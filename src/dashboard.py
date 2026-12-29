@@ -1216,6 +1216,11 @@ def _record_photometry_outcome(fits_path: str, ok: bool, reason: str | None) -> 
         rec["count"] = int(rec.get("count", 0)) + 1
         rec["reason"] = reason
         rec["at"] = time.time()
+        try:
+            st = os.stat(key)
+            rec["sig"] = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            pass
         _phot_failures[key] = rec
         if len(_phot_failures) > _PHOT_DEAD_LETTER_MAX:
             oldest = sorted(_phot_failures.items(), key=lambda kv: kv[1].get("at", 0))
@@ -1242,6 +1247,15 @@ def _photometry_dead_lettered(key: str) -> dict | None:
         if max_age_s > 0 and time.time() - float(rec.get("at") or 0) > max_age_s:
             _phot_failures.pop(key, None)   # aged out → one more chance
             return None
+        prev_sig = rec.get("sig")
+        if prev_sig is not None:
+            try:
+                st = os.stat(key)
+                if (st.st_mtime_ns, st.st_size) != prev_sig:
+                    _phot_failures.pop(key, None)   # FITS changed on disk → allow retry (#386)
+                    return None
+            except OSError:
+                pass
         if int(rec.get("count", 0)) < _PHOT_MAX_ATTEMPTS:
             return None
         return dict(rec)
@@ -1320,7 +1334,8 @@ def _record_frame_tracking(fits_path: str) -> None:
 def _enqueue_photometry(fits_path: str, target_name: str | None = None,
                         auid: str | None = None,
                         ra_deg: float | None = None,
-                        dec_deg: float | None = None) -> str:
+                        dec_deg: float | None = None,
+                        force: bool = False) -> str:
     """Submit a FITS file for photometry.
 
     ``target_name`` / ``auid`` (optional) override FITS OBJECT for VSP / AAVSO
@@ -1361,7 +1376,11 @@ def _enqueue_photometry(fits_path: str, target_name: str | None = None,
                     "tonight": _fits_export_night_utc()},
         )
         return "refused_previous_night"
-    dead = _photometry_dead_lettered(_phot_key(fits_path))
+    phot_key = _phot_key(fits_path)
+    if force:
+        with _phot_failures_lock:
+            _phot_failures.pop(phot_key, None)
+    dead = _photometry_dead_lettered(phot_key)
     if dead is not None:
         logger.info(
             "Photometry enqueue refused for dead-lettered %s (%d failed "
@@ -4978,6 +4997,7 @@ def _run_stacking_bg(
                                     "to fix the stack's field")
                         else:
                             ref_read = True
+                            stacker.ref_ra_h, stacker.ref_dec = ref_ra_h, ref_dec
                         if (ref_read and stacker.sky_ra_h is None
                                 and not field_unverified and ref_ra_h is not None):
                             # No commanded goto to name the field: the
@@ -9620,25 +9640,37 @@ def api_photometry_enqueue():
             "night": night,
             "tonight": tonight,
         }), 409
+    force = bool(data.get("force", False))
     enq_status = _enqueue_photometry(
         abs_path,
         target_name=override or None,
         auid=override_auid or None,
+        force=force,
     )
     with _state_lock:
         queued = _state["photometry"].get("queued", 0)
     if isinstance(enq_status, str) and enq_status.startswith(("refused", "dropped")):
-        return jsonify({
-            "ok": False,
-            "status": enq_status,
-            "error": (
-                "photometry queue full of higher-priority jobs"
-                if enq_status == "dropped_full" else
-                f"photometry enqueue refused ({enq_status})"
-            ),
-            "path": abs_path,
-            "queued": queued,
-        }), 409
+        body = {"ok": False, "status": enq_status, "path": abs_path, "queued": queued}
+        if enq_status == "dropped_full":
+            body["error"] = "photometry queue full of higher-priority jobs"
+        elif enq_status == "refused_dead_letter":
+            dead = _photometry_dead_lettered(_phot_key(abs_path)) or {}
+            reason = str(dead.get("reason") or "previous photometry attempts failed")
+            attempts = int(dead.get("count") or _PHOT_MAX_ATTEMPTS)
+            body["reason"] = reason
+            body["attempts"] = attempts
+            body["error"] = (
+                f"photometry enqueue refused (refused_dead_letter: failed {attempts} "
+                f"times — {reason}). Pass force=true or clear the dead letter to retry."
+            )
+            body["tell_the_user"] = (
+                f"This frame already failed photometry {attempts} times ({reason}), "
+                "so the node stopped retrying it automatically. Take a new frame, "
+                "or retry with force=true after fixing the cause."
+            )
+        else:
+            body["error"] = f"photometry enqueue refused ({enq_status})"
+        return jsonify(body), 409
     logger.info(
         "Photometry enqueue requested: %s (queued=%s override=%r auid=%r)",
         abs_path, queued, override or None, override_auid or None,
@@ -10916,6 +10948,9 @@ def _export_live_stack_science(
     if hasattr(stacker, "sky_ra_h"):
         cmd_ra = getattr(stacker, "sky_ra_h", None)
         cmd_dec = getattr(stacker, "sky_dec", None)
+        if (cmd_ra is None or cmd_dec is None) and not getattr(stacker, "field_unverified", False):
+            cmd_ra = getattr(stacker, "ref_ra_h", None)
+            cmd_dec = getattr(stacker, "ref_dec", None)
     else:
         cmd_ra, cmd_dec = _commanded_sky_radec()
     if cmd_ra is not None and cmd_dec is not None:
