@@ -359,6 +359,11 @@ def _missing(account: str) -> Optional[str]:
     return None
 
 
+def read_file_only(account: str) -> Optional[str]:
+    """A secret from the node's file, never looking in the legacy keychain."""
+    return _file_get(account)
+
+
 def set_password(account: str, password: str, *, service: str = _SERVICE) -> str:
     """Persist a secret in the node's own file.
 

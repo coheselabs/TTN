@@ -64,6 +64,12 @@ SAFETY_ROUTES = frozenset({
     ("DELETE", "/api/safety/horizon-scan"),
 })
 
+#: Account sign-ins that never touch the telescope, so the lock ignores them.
+NO_HARDWARE_ROUTES = frozenset({
+    ("POST", "/api/aavso/signin"),
+    ("POST", "/api/aavso/session"),
+})
+
 #: The lock's own routes handle their own rules.
 LOCK_ROUTE_PREFIX = "/api/control"
 
@@ -305,7 +311,7 @@ class ControlLock:
                 # The lock's own routes are never refused; the handlers
                 # decide what acquire and release may do.
                 return None
-            if method in READ_METHODS:
+            if method in READ_METHODS or (method, path) in NO_HARDWARE_ROUTES:
                 return None
             if (method, path) in SAFETY_ROUTES:
                 if h is not None and not mine:

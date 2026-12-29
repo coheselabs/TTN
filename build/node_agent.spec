@@ -213,6 +213,7 @@ hidden_imports = [
     # can always find where it is installed and its credential store.
     "src.install_location",
     "src.credential_store",
+    "src.aavso_session",
     "src.self_update",
 
     # ── standard library modules PyInstaller sometimes misses ─────────────────
