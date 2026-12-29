@@ -66,6 +66,7 @@ from src import setup_assistant
 from src.commissioning import CommissioningManager
 from src import seestar_smb
 from src.atomic_write import atomic_write_text
+from src.idle_park import IdlePark
 from src.control_lock import (CLIENT_HEADER, INVALID_CLIENT_MESSAGE,
                               ControlLock, InvalidClient, normalise_client)
 
@@ -105,6 +106,8 @@ def _reject_cross_origin():
 #: One driver at a time (src/control_lock.py). Registered after the origin
 #: check, so a refused cross-origin request never touches the lock.
 _control_lock = ControlLock()
+#: Parks the scope when the agent driving it goes silent (src/idle_park.py).
+_idle_park = IdlePark()
 
 
 def _bad_client_response():
@@ -132,6 +135,7 @@ def _enforce_control_lock():
                        client or "an unnamed client",
                        refusal["control_lock"].get("holder"))
         return jsonify(refusal), 423
+    _idle_park.note(request.method, request.path, client)
     return None
 
 
@@ -180,6 +184,8 @@ def api_control_release():
     force = data.get("force") is True or str(data.get("force")).lower() == "true"
     ok, body = _control_lock.release(client, force=force,
                                      reason=str(data.get("reason") or ""))
+    if ok and force and body.get("released"):
+        _idle_park.taken_over(client)
     return (jsonify(body), 200) if ok else (jsonify(body), 409)
 
 
@@ -6207,6 +6213,98 @@ def _device_work_running() -> bool:
     return False
 
 
+def _idle_park_busy() -> Optional[str]:
+    """Work that is running or waiting, which the idle put-away must not touch."""
+    with _sched_lock:
+        if _sched_state.get("running"):
+            return "a schedule"
+    with _imaging_lock:
+        if _imaging_window is not None or _imaging_state.get("running"):
+            return "requested imaging"
+    if _device_work_running():
+        return "a stack, centering or autofocus"
+    with _scan_lock:
+        if _scan_state.get("running"):
+            return "a horizon scan"
+    with _state_lock:
+        if _state["camera"].get("exposing"):
+            return "an exposure"
+        if (_state["telescope"].get("busy")
+                or _state["telescope"].get("arm_busy")):
+            return "a mount command"
+    return None
+
+
+def _idle_park_tick() -> None:
+    """Park the scope if the agent that was driving it has gone silent.
+
+    Issue #388: a chat that hits its usage limit mid-run never sends the park.
+    Every park made here is logged with "Idle put-away" and recorded as an
+    ``idle_park`` event, so it cannot be mistaken for another one.
+    """
+    ticket = _idle_park.due(_control_lock.holder(), _idle_park_busy())
+    tel = _tel
+    if ticket is None or tel is None:
+        return
+    try:
+        with _device_lock:
+            # A command or a run may have arrived while waiting for the mount.
+            if (not _idle_park.still_due(ticket) or _control_lock.holder()
+                    or _idle_park_busy() or tel.is_slewing()):
+                return
+            try:
+                tracking = bool(tel.is_tracking())
+            except Exception:  # noqa: BLE001 - unknown: go by the park state
+                tracking = False
+            if tel.is_parked() and not tracking:
+                _idle_park.disarm(ticket)
+                return
+            logger.warning(
+                "Idle put-away: parking the telescope. '%s' was driving it, "
+                "nothing has been heard from it for %d s and no schedule, "
+                "imaging or stack is running", ticket["client"], ticket["idle_s"])
+            result = tel.park()
+            result = result if isinstance(result, str) else "parked"
+            _publish_park_state(tel)
+    except Exception as exc:  # noqa: BLE001
+        retry = _idle_park.failed(ticket)
+        logger.error("Idle put-away: park failed (%s)%s", exc,
+                     "; will try again" if retry else "; giving up")
+        _telemetry.event("idle_park_failed", severity="error",
+                         detail={"client": ticket["client"],
+                                 "error": str(exc)[:200]})
+        return
+    if result == "tracking_stopped":
+        logger.warning("Idle put-away: only tracking could be stopped; the arm "
+                       "may still be open (%s)",
+                       getattr(tel, "last_park_detail", ""))
+    if _cover is not None:
+        try:
+            _cover.close_cover()
+        except Exception as exc:  # noqa: BLE001
+            logger.error("Idle put-away: could not close the cover: %s", exc)
+            result = f"{result}, cover not closed"
+    _idle_park.parked(ticket, result)
+    _telemetry.event("idle_park", severity="warning",
+                     detail={"client": ticket["client"],
+                             "idle_s": ticket["idle_s"], "result": result})
+
+
+def _if_chat_stops() -> dict:
+    """For a reply to a chat starting a run: what happens if the chat stops."""
+    notice = _idle_park.notice() if request.headers.get(CLIENT_HEADER) else None
+    return {"if_chat_stops": notice} if notice else {}
+
+
+def _idle_park_loop() -> None:
+    while True:
+        time.sleep(30)
+        try:
+            _idle_park_tick()
+        except Exception:
+            logger.exception("Idle put-away check failed")
+
+
 def _run_imaging_window(window: dict) -> None:
     global _imaging_window
     stop = window["stop"]
@@ -6342,7 +6440,8 @@ def api_imaging_run():
     threading.Thread(target=_run_imaging_window, args=(window,),
                      daemon=True, name="imaging-window").start()
     return jsonify({"ok": True, "starts_in_minutes": delay_min,
-                    "duration_minutes": duration_min or None})
+                    "duration_minutes": duration_min or None,
+                    **_if_chat_stops()})
 
 
 def _research_window_expired() -> bool:
@@ -6896,6 +6995,7 @@ def api_status():
         snapshot["control_lock"] = _control_lock.status(_request_client())
     except InvalidClient:
         snapshot["control_lock"] = _control_lock.status()
+    snapshot["idle_park"] = _idle_park.status()
     if _commissioning is not None:
         snapshot["commissioning"] = _commissioning.status()
     # _state["error"] is written by _on_safety_unsafe() when a stop trips.
@@ -11018,6 +11118,7 @@ def api_stack_start():
         "ok": True,
         "export_science": export_science,
         "target_name": target_name,
+        **_if_chat_stops(),
     })
 
 
@@ -12884,6 +12985,7 @@ def launch(port: int = 5173) -> None:
 
     cfg = _load_config()
     _control_lock.configure(cfg.get("control_lock"))
+    _idle_park.configure(cfg.get("control_lock"))
     log_cfg = cfg.get("logging", {})
     log_fmt = log_cfg.get("format", "%(asctime)s [%(levelname)s] %(name)s: %(message)s")
     handlers: list = [logging.StreamHandler()]
@@ -13057,6 +13159,8 @@ def launch(port: int = 5173) -> None:
     )
     _supervisor.start()
     _start_self_updater()
+    threading.Thread(target=_idle_park_loop, daemon=True,
+                     name="idle-park").start()
 
     flask_thread = threading.Thread(
         target=lambda: app.run(
