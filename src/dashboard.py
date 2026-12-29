@@ -5286,6 +5286,11 @@ def _public_site_time(raw: Any) -> Optional[dict]:
             out["clock_corrected"] = raw["clock_corrected"]
         if raw.get("clock_sync_method") == "seestar_native":
             out["clock_sync_method"] = "seestar_native"
+        if "clock_offset_before_s" in raw:
+            out["clock_offset_before_s"] = _num(raw.get("clock_offset_before_s"))
+        if raw.get("native_clock_sync") in (
+                "not_available", "failed", "unverified", "ignored", "verified"):
+            out["native_clock_sync"] = raw["native_clock_sync"]
         if isinstance(raw.get("warning"), str):
             out["warning"] = raw["warning"]
         if raw.get("skipped"):
@@ -5359,6 +5364,13 @@ def _sync_mount_site_time(reason: str) -> Optional[dict]:
                 result = tel.sync_site_and_time(lat, lon, elev)
     except Exception as exc:  # noqa: BLE001 - must never block the caller
         logger.warning("Mount site/time sync (%s) failed: %s", reason, exc)
+        # Do not leave an earlier "clock corrected" standing as the last sync.
+        with _state_lock:
+            _state["telescope"]["site_time"] = {
+                "ok": False, "reason": reason,
+                "synced_at": datetime.now(timezone.utc).isoformat(),
+                "warning": "The last mount site/time sync failed, so the "
+                           "mount's clock is unverified. See the node log."}
         return None
     if not isinstance(result, dict):
         return None
@@ -8352,9 +8364,12 @@ def api_tracking():
     body: dict = {"ok": True}
     if enabled:
         site_time = _sync_mount_site_time("tracking_on")
-        # Issue #338: tracking is on, but say so if it will point wrong.
-        if site_time and site_time.get("clock_corrected") is False:
-            body["clock_corrected"] = False
+        # Issue #338: tracking is on, but say so if it will point wrong, or
+        # (#261) if the clock could not be read back at all.
+        if site_time and site_time.get("clock_corrected") is not True and (
+                site_time.get("clock_corrected") is False
+                or site_time.get("warning")):
+            body["clock_corrected"] = site_time.get("clock_corrected")
             body["clock_offset_s"] = site_time.get("clock_offset_s")
             body["warning"] = site_time.get("warning") or (
                 "Tracking is on, but the mount's clock is still wrong. "

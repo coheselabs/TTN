@@ -440,7 +440,8 @@ def register(server, agent: AgentClient) -> None:
         """Turn sidereal tracking on or off.
 
         If clock_corrected is false in the result, the mount's clock is still
-        wrong: read warning and fix it before observing.
+        wrong: read warning and fix it before observing. If it is null, the
+        clock could not be read back, so do not call it synced.
         """
         require_non_production("change telescope tracking")
         return agent.post("/api/telescope/tracking", {"enabled": bool(enabled)})
@@ -468,7 +469,10 @@ def register(server, agent: AgentClient) -> None:
         unreadable, then reads them back with the clock offset.
         On a Seestar with native control enabled, a sync tries the native
         time setter if the ALPACA read-back still shows an offset (automatic
-        syncs do this too). Check clock_corrected and warning as well as ok.
+        syncs do this too). Check clock_corrected and warning as well as ok;
+        only clock_corrected true means the clock was verified.
+        clock_offset_before_s and clock_offset_s show whether the sync moved
+        the clock; native_clock_sync says what happened to the native setter.
         This also runs automatically on connect, schedule start, before
         slews and after tracking is enabled. It does not move the mount.
         """
