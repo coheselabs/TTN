@@ -184,6 +184,7 @@ def register(server, agent: AgentClient) -> None:
         path: str,
         target_name: str = "",
         auid: str = "",
+        force: bool = False,
     ) -> dict:
         """Enqueue a FITS file (e.g. under fits_export/) for photometry.
 
@@ -201,6 +202,8 @@ def register(server, agent: AgentClient) -> None:
             body["target_name"] = tn
         elif au:
             body["auid"] = au
+        if force:
+            body["force"] = True
         return agent.post("/api/photometry/enqueue", body, timeout=30.0)
 
     @server.tool(annotations=READ_ONLY)
