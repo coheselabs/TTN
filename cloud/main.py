@@ -12,6 +12,8 @@ Starts the Flask API plus background loops:
     maintenance      → daily (image pruning, light pollution refresh monthly)
 """
 
+import ctypes
+import gc
 import logging
 import os
 import re
@@ -52,6 +54,20 @@ def load_config(path=None) -> dict:
         return {}
 
 
+def _release_memory() -> None:
+    """Hand freed memory back to the OS after a background pass.
+
+    Railway bills the memory a process holds, and glibc keeps freed blocks
+    after a large replan or calibration run. A no-op where malloc_trim does
+    not exist (macOS, musl).
+    """
+    gc.collect()
+    try:
+        ctypes.CDLL(None).malloc_trim(0)
+    except (AttributeError, OSError):
+        pass
+
+
 def _loop(name: str, interval_s: float, fn) -> None:
     """Run fn forever on an interval; one failure never kills the loop."""
     def runner():
@@ -61,6 +77,7 @@ def _loop(name: str, interval_s: float, fn) -> None:
                 fn()
             except Exception as exc:
                 logger.error("%s loop failed: %s", name, exc)
+            _release_memory()
             time.sleep(interval_s)
     threading.Thread(target=runner, daemon=True, name=name).start()
 

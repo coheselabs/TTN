@@ -1,0 +1,40 @@
+name: Setup harness
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  damaged-files:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: brew install postgresql@17
+      - run: pip install -r requirements.txt -r cloud/requirements.txt pytest
+      - run: make setup-harness PYTHON=python
+
+  installer:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: brew install postgresql@17
+      - run: pip install -r requirements.txt -r cloud/requirements.txt pyinstaller
+      - name: Point the test build at the local cloud
+        run: sed -i '' "s|https://api.thetelescope.net|http://127.0.0.1:8765|" build/config.template.yaml
+      - name: Build an unsigned installer
+        run: |
+          python build/build.py --bundle-only --clean
+          VERSION=0.0.0 bash build/macos/build_dmg.sh
+      - name: Install, reinstall and check setup reaches ready
+        run: python -m tests.setup_harness.installed_check dist/TelescopeNetNode-0.0.0-macOS.pkg

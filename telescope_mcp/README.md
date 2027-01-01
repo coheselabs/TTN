@@ -114,6 +114,13 @@ someone else's lock, for a person at the telescope taking over.
 A client that sends no name (the desktop app, `curl`) still drives while
 nobody holds the lock, and is refused while somebody does.
 
+If the named client that was driving goes silent (a chat that hit its usage
+limit, say), the node parks the telescope itself once nothing has been heard
+from it for `control_lock.idle_park_s` seconds (default 1200, 0 = off), it
+holds no lock, and no schedule, imaging program, stack or other work is running
+or waiting. The node log line starts with `Idle put-away`, an `idle_park` event
+is recorded, and `node_status` shows it under `idle_park`.
+
 ## When the tools do not appear
 
 ```bash

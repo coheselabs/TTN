@@ -123,6 +123,7 @@ commissioning:
 
 control_lock:                   # one client drives the scope at a time
   enabled: true
+  idle_park_s: 1200             # park when that client goes silent and nothing is running (0 = off)
   ttl_s: 600                    # runs out this long after the holder's last request
 
 image_watcher:

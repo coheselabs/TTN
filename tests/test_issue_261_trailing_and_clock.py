@@ -96,6 +96,88 @@ class ClockSyncVerifiedTest(unittest.TestCase):
                       [c.args[0] for c in event.call_args_list])
 
 
+class ClockSyncReportedHonestlyTest(unittest.TestCase):
+    """Say what a sync did and did not verify, for the next night at the mount."""
+
+    def _sync(self, tel, reason="manual"):
+        with patch.object(dash, "_tel", tel), \
+                patch.object(dash, "_observer_site_from_disk",
+                             return_value=(31.36, -99.44, 525.0)), \
+                patch.object(dash._telemetry, "event"):
+            return dash._sync_mount_site_time(reason)
+
+    def setUp(self):
+        with dash._state_lock:
+            saved = dash._state["telescope"].get("site_time")
+
+        def restore():
+            with dash._state_lock:
+                dash._state["telescope"]["site_time"] = saved
+
+        self.addCleanup(restore)
+
+    def test_reports_offset_before_and_that_native_control_was_not_there(self):
+        tel, _ = _mount(follows_utcdate=False)
+        result = self._sync(tel)
+        self.assertAlmostEqual(result["clock_offset_before_s"], -8.0, delta=1.0)
+        self.assertEqual(result["native_clock_sync"], "not_available")
+        self.assertIn("not attached", result["warning"])
+
+    def test_reports_what_the_native_setter_did(self):
+        for exc, outcome in ((None, "ignored"),
+                             (SeestarRpcError("private"), "failed")):
+            with self.subTest(outcome=outcome):
+                tel, _ = _mount(follows_utcdate=False)
+                native = MagicMock()
+                native.set_utc_time.side_effect = exc
+                tel.set_native_mount(native)
+                self.assertEqual(self._sync(tel)["native_clock_sync"], outcome)
+
+    def test_refused_time_write_still_warns_on_automatic_sync(self):
+        tel, alpaca = _mount(follows_utcdate=False)
+
+        def refuse(attr, **_kw):
+            if attr == "utcdate":
+                raise AlpacaError("Not implemented", NOT_IMPLEMENTED)
+
+        alpaca._put.side_effect = refuse
+        result = self._sync(tel, "slew")
+        self.assertFalse(result["clock_corrected"])
+        self.assertIn("refused the time update", result["warning"])
+
+    def test_unreadable_clock_is_not_reported_as_synced(self):
+        tel, alpaca = _mount(follows_utcdate=True)
+        get = alpaca._get.side_effect
+
+        def read(attr, **kw):
+            if attr == "utcdate":
+                raise ConnectionError("unreachable")
+            return get(attr, **kw)
+
+        alpaca._get.side_effect = read
+        result = self._sync(tel, "tracking_on")
+        self.assertNotIn("clock_corrected", result)
+        self.assertIn("could not be verified", result["warning"])
+        with patch.object(dash, "_tel", tel), \
+                patch.object(tel, "is_slewing", return_value=False), \
+                patch.object(dash, "_observer_site_from_disk",
+                             return_value=(31.36, -99.44, 525.0)), \
+                patch.object(dash._telemetry, "event"):
+            body = dash.app.test_client().post(
+                "/api/telescope/tracking", json={"enabled": True}).get_json()
+        self.assertIsNone(body["clock_corrected"])
+        self.assertIn("could not be verified", body["warning"])
+
+    def test_failed_sync_does_not_leave_an_earlier_success_standing(self):
+        tel, _ = _mount(follows_utcdate=True)
+        self.assertTrue(self._sync(tel)["clock_corrected"])
+        with patch.object(tel, "sync_site_and_time", side_effect=RuntimeError("x")):
+            self.assertIsNone(self._sync(tel))
+        last = dash._state["telescope"]["site_time"]
+        self.assertFalse(last["ok"])
+        self.assertNotIn("clock_corrected", last)
+
+
 class NativeClockRecoveryTest(unittest.TestCase):
     def test_manual_endpoint_recovers_clock_through_native_seestar_protocol(self):
         tel, alpaca = _mount(follows_utcdate=False)
