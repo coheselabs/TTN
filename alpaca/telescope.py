@@ -251,6 +251,21 @@ class Telescope:
             except Exception as exc:  # noqa: BLE001 - read is diagnostic only
                 out[attr] = None
                 out["errors"][attr] = str(exc)
+        # Best-effort mount mode / tracking rate / epoch diagnostics (#389).
+        _ALIGNMENT_MODES = {0: "alt_az", 1: "polar", 2: "german_polar"}
+        _TRACKING_RATES = {0: "sidereal", 1: "lunar", 2: "solar", 3: "king"}
+        _EQUATORIAL_SYSTEMS = {0: "other", 1: "topocentric", 2: "j2000", 3: "j2050", 4: "b1950"}
+        for attr, key, table in (
+            ("alignmentmode", "alignment_mode", _ALIGNMENT_MODES),
+            ("trackingrate", "tracking_rate", _TRACKING_RATES),
+            ("equatorialsystem", "equatorial_system", _EQUATORIAL_SYSTEMS),
+        ):
+            try:
+                raw_val = self._c._get(attr)
+                if isinstance(raw_val, int):
+                    out[key] = table.get(raw_val, str(raw_val))
+            except Exception:  # noqa: BLE001
+                pass
         return out
 
     def _read_mount_clock(self) -> dict:

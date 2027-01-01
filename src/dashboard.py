@@ -12603,6 +12603,7 @@ def _run_schedule_bg(items: list, source: str = "manual",
                 "current_frame": 0, "total_frames": 0,
                 "frames_completed": 0,
                 "completed": 0, "total": len(items), "error": None,
+                "item_outcomes": [],
                 "source": source,
                 "started_at": time.time(),
                 "tracking_warning": None,
@@ -12790,16 +12791,29 @@ def _run_schedule_bg(items: list, source: str = "manual",
             _wait_for_link()
             if _sched_cancelled() or not _tonight_allows_observing():
                 break
+            obs_exc = None
             try:
                 _run_schedule_item(idx, item)
             except Exception as exc:
                 # A single bad observation must not abort the whole night.
+                obs_exc = str(exc)
                 logger.error("Schedule: observation %d (%s) failed: %s",
                              idx, item.get("target", "?"), exc)
                 with _sched_lock:
-                    _sched_state["error"] = str(exc)
+                    _sched_state["error"] = obs_exc
+                    _sched_state["current_item_outcome"] = "failed"
+                    _sched_state["current_failure_reason"] = obs_exc[:300]
             with _sched_lock:
                 _sched_state["completed"] = idx + 1
+                outcomes = _sched_state.setdefault("item_outcomes", [])
+                outcomes.append({
+                    "item_id": str(item.get("item_id") or ""),
+                    "target": str(item.get("target") or ""),
+                    "outcome": str(_sched_state.get("current_item_outcome") or "unknown"),
+                    "reason": str(_sched_state.get("current_failure_reason") or obs_exc or ""),
+                    "frames_completed": int(_sched_state.get("frames_completed") or 0),
+                    "total_frames": int(item.get("expCount", 1)),
+                })
             logger.info("Schedule: ✓ %s (%d/%d)",
                         item.get("target", "?"), idx + 1, len(items))
 
