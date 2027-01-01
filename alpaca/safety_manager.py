@@ -196,6 +196,9 @@ class SafetyManager:
         # nodes.dry_run_until (see cloud/registry.py::dry_run_active) —
         # never enabled locally by default.
         self._dry_run           : bool            = False
+        # Owner safety override (src/safety_override.py); set by the dashboard.
+        self.override_active    : Callable[[], bool] = lambda: False
+        self._override_seen     : bool            = False
 
         # Mutable safety state — always access under self._lock
         self._safe             : bool            = True
@@ -316,6 +319,8 @@ class SafetyManager:
 
     def is_safe(self) -> bool:
         """Return True if it is safe to continue operations."""
+        if self.override_active():
+            return True
         with self._lock:
             return self._safe
 
@@ -330,6 +335,8 @@ class SafetyManager:
         brighter than ``twilight_bright_mag_limit`` are allowed; an unknown
         magnitude is treated conservatively as not bright enough.
         """
+        if self.override_active():
+            return True
         with self._lock:
             if not self._safe:
                 return False
@@ -373,6 +380,8 @@ class SafetyManager:
         az_deg : float
             Azimuth in degrees (0–360, North = 0, clockwise positive).
         """
+        if self.override_active():
+            return -90.0
         mask = self._horizon_mask
         if not mask:
             return 0.0
@@ -428,19 +437,21 @@ class SafetyManager:
             except Exception:
                 pass
 
+        overridden = self.override_active()
         with self._lock:
             return {
-                "safe":              self._safe,
+                "safety_override":   overridden,
+                "safe":              self._safe or overridden,
                 "parked":            self._parked,
                 "park_attempted":    self._park_latched,
                 "park_state":        self._park_result,
-                "reason":            self._reason,
+                "reason":            "" if overridden else self._reason,
                 "heartbeat_ok":      self._heartbeat_ok,
                 "last_heartbeat":    self._last_heartbeat,
                 "disconnected_secs": round(elapsed, 1) if elapsed is not None else None,
                 "sun_elevation":     sun_el,
                 "dawn_threshold":    self._dawn_elevation,
-                "twilight":          self._twilight,
+                "twilight":          self._twilight and not overridden,
                 "twilight_park_threshold":    self._twilight_park_elevation,
                 "twilight_bright_mag_limit":  self._twilight_bright_mag_limit,
                 "horizon_mask_knots": len(self._horizon_mask),
@@ -500,6 +511,7 @@ class SafetyManager:
                 self._run_connection_check()
                 next_check = now + self._heartbeat_interval
 
+            self.sync_override()
             with self._lock:
                 safe   = self._safe
                 reason = self._reason
@@ -511,6 +523,17 @@ class SafetyManager:
                 self._run_dawn_clear()
 
             self._stop_event.wait(timeout=5.0)
+
+    def sync_override(self) -> None:
+        """Clear latched stops when the safety override starts or ends.
+
+        Clearing at the end matters as much as at the start: a latch left over
+        from before would stop the watchdog from parking again in daylight.
+        """
+        on = self.override_active()
+        if on != self._override_seen:
+            self._override_seen = on
+            self.reset()
 
     def _run_connection_check(self) -> None:
         with self._lock:
@@ -615,7 +638,7 @@ class SafetyManager:
             )
 
     def _run_dawn_check(self) -> None:
-        if self._dry_run:
+        if self._dry_run or self.override_active():
             return
         if self._lat == 0.0 and self._lon == 0.0:
             return

@@ -42,6 +42,7 @@ from alpaca.client import AlpacaError, NOT_IMPLEMENTED
 from alpaca.discovery import discover_servers
 import src.science_preload  # noqa: F401  (must precede any thread; #238)
 from alpaca.safety_manager import SafetyManager, is_twilight_stop_reason
+from src.safety_override import CONFIRMATION_PHRASE, WARNING as OVERRIDE_WARNING, SafetyOverride
 from alpaca.telescope import Telescope, PARK_PARKED, CLOCK_TOLERANCE_S
 from alpaca.camera import Camera, ExposureCancelled
 from alpaca.focuser import Focuser
@@ -76,6 +77,8 @@ from src.control_lock import (CLIENT_HEADER, INVALID_CLIENT_MESSAGE,
 
 app = Flask(__name__)
 logging.getLogger("werkzeug").setLevel(logging.WARNING)
+
+_safety_override = SafetyOverride()
 
 _LOCAL_HOSTNAMES = {"localhost", "127.0.0.1", "::1", "[::1]"}
 
@@ -5563,6 +5566,8 @@ def _slew_rejection(ra_h: float, dec_d: float) -> Optional[str]:
     cancelled the night at 1/N (issue #68). Always refuse alt < floor when the
     observer location is known.
     """
+    if _safety_override.active():
+        return None
     if _safety_mgr is not None and not _safety_mgr.is_safe():
         reason = _safety_mgr.status().get("reason") or "unknown"
         return f"system is in an unsafe state ({reason})"
@@ -5922,6 +5927,10 @@ _TONIGHT_PENDING_STATUSES = frozenset({"proposed"})
 def _set_stand_down_latch(reason: str = "", source: str = "local") -> None:
     """Arm the local stand-down latch — blocks auto slews/exposes/schedules."""
     global _stand_down_latch, _stand_down_latch_reason, _stand_down_latch_source
+    # Stop always wins: a new stand-down ends the safety override.
+    _safety_override.disable(f"stand-down: {reason}")
+    if _safety_mgr is not None:
+        _safety_mgr.sync_override()
     with _stand_down_latch_lock:
         _stand_down_latch = True
         _stand_down_latch_reason = (reason or "stand-down")[:300]
@@ -5975,6 +5984,12 @@ def _on_cloud_tonight(intent: dict) -> None:
         previous = dict(_tonight)
         _tonight.clear()
         _tonight.update(intent or {})
+
+    if (not intent.get("observing") and intent.get("decided_via") != "member"
+            and _safety_override.active()):
+        logger.warning("Safety override on — ignoring tonight hold: %s",
+                       intent.get("reason") or intent.get("status"))
+        return
 
     if intent.get("observing"):
         _clear_stand_down_latch(reason=f"tonight observing ({intent.get('status', '')})")
@@ -6065,6 +6080,8 @@ def _tonight_allows_observing() -> bool:
     """
     if _stand_down_latched():
         return False
+    if _safety_override.active():
+        return True
     intent = _tonight_intent()
     if not intent:
         return True
@@ -9865,6 +9882,45 @@ def api_safety_reset():
     return jsonify({"ok": True, "cleared": cleared, **_safety_mgr.status()})
 
 
+def _override_payload() -> dict:
+    return {**_safety_override.status(), "warning": OVERRIDE_WARNING,
+            "confirmation_phrase": CONFIRMATION_PHRASE}
+
+
+@app.route("/api/safety/override", methods=["GET"])
+def api_safety_override_status():
+    return jsonify(_override_payload())
+
+
+@app.route("/api/safety/override", methods=["POST"])
+def api_safety_override_enable():
+    """Turn off safety refusals for 24h. Body: {confirmation: <exact phrase>}."""
+    data = request.get_json(silent=True)
+    confirmation = data.get("confirmation") if isinstance(data, dict) else None
+    try:
+        _safety_override.enable(confirmation)
+    except ValueError as exc:
+        return jsonify({"error": str(exc), **_override_payload()}), 400
+    except OSError as exc:
+        logger.error("Could not save safety override: %s", exc)
+        return jsonify({"error": "could not save the override; it stays off"}), 500
+    _clear_stand_down_latch(reason="safety override")
+    if _safety_mgr is not None:
+        _safety_mgr.sync_override()
+    _telemetry.event("safety_override_enabled", severity="critical",
+                     detail={"actor": _request_actor()})
+    return jsonify(_override_payload())
+
+
+@app.route("/api/safety/override", methods=["DELETE"])
+def api_safety_override_disable():
+    if _safety_override.disable(f"turned off by {_request_actor()}"):
+        _telemetry.event("safety_override_disabled", severity="info")
+    if _safety_mgr is not None:
+        _safety_mgr.sync_override()
+    return jsonify(_override_payload())
+
+
 @app.route("/api/image")
 def api_image():
     with _last_image_lock:
@@ -12647,6 +12703,8 @@ def _wait_for_darkness(max_wait_s: float = 16 * 3600) -> bool:
             status = _safety_mgr.status()
         except Exception:
             return True
+        if _safety_override.active():
+            return True
         if status.get("dry_run"):
             return True  # admin dry-run testing mode — ignore actual sun position
         sun = status.get("sun_elevation")
@@ -13688,6 +13746,7 @@ def launch(port: int = 5173) -> None:
     _park_log.load()
     _safety_mgr = SafetyManager(config=cfg, on_unsafe=_on_safety_unsafe)
     _safety_mgr.on_park = _record_safety_park
+    _safety_mgr.override_active = _safety_override.active
     _safety_mgr.start()
 
     iw_cfg = cfg.get("image_watcher", {})
