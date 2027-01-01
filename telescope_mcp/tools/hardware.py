@@ -191,7 +191,7 @@ def register(server, agent: AgentClient) -> None:
         path: str,
         target_name: str = "",
         auid: str = "",
-        allow_object_mismatch: bool = False,
+        force: bool = False,
     ) -> dict:
         """Enqueue a FITS file (e.g. under fits_export/) for photometry.
 
@@ -213,8 +213,8 @@ def register(server, agent: AgentClient) -> None:
             body["target_name"] = tn
         elif au:
             body["auid"] = au
-        if allow_object_mismatch:
-            body["allow_object_mismatch"] = True
+        if force:
+            body["force"] = True
         return agent.post("/api/photometry/enqueue", body, timeout=30.0)
 
     @server.tool(annotations=READ_ONLY)
