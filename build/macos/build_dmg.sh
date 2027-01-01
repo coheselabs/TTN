@@ -107,6 +107,15 @@ cp "build/icon.icns" "${RESOURCES_DIR}/AppIcon.icns"
 # Shipping the app alongside that would put a second, diverging control surface
 # in /Applications and hand new members the one we are moving away from.
 
+# ── AAVSO sign-in window ──────────────────────────────────────────────────────
+# Inside the bundle so self-updates carry it. Nested code is signed first.
+SIGNIN_APP="${CONTENTS}/Helpers/AAVSO Sign-in.app"
+bash "${BUILD_DIR}/aavso_signin/build.sh" "${SIGNIN_APP}" "${VERSION}"
+if [ -n "${SIGN_ID}" ]; then
+    codesign --force --options runtime --timestamp --sign "${SIGN_ID}" "${SIGNIN_APP}"
+    codesign --verify --strict --verbose=2 "${SIGNIN_APP}"
+fi
+
 # ── Code signing ───────────────────────────────────────────────────────────────
 # Hardened runtime + secure timestamp are both required for notarization. The
 # PyInstaller binary's embedded libraries were already signed at build time

@@ -33,6 +33,7 @@ hidden_imports = [
     # ── MCP tool interface (imported lazily behind --mcp, so static analysis
     #    never reaches it) ───────────────────────────────────────────────────
     "telescope_mcp",
+    "telescope_mcp.lifecycle",
     "telescope_mcp.local_server",
     "telescope_mcp.node_server",
     "telescope_mcp.register_client",
@@ -213,6 +214,7 @@ hidden_imports = [
     # can always find where it is installed and its credential store.
     "src.install_location",
     "src.credential_store",
+    "src.aavso_session",
     "src.self_update",
 
     # ── standard library modules PyInstaller sometimes misses ─────────────────

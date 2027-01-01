@@ -59,6 +59,9 @@ commissioning:
 control_lock:
   enabled: true
   ttl_s: 600
+  # Park the scope when the client that was driving it has been silent this
+  # long and nothing is running or waiting on the node (0 = off).
+  idle_park_s: 1200
 devices:
   camera:
     device_number: 0

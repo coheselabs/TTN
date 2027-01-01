@@ -16,6 +16,9 @@ COPY website/ website/
 RUN mkdir -p /app/cloud_data/aavso_batches /app/cloud_data/raw_images
 
 ENV PYTHONUNBUFFERED=1
+# Fewer glibc arenas: with 8 request threads plus the background loops, each
+# thread otherwise grows its own pool and memory (which is billed) stays high.
+ENV MALLOC_ARENA_MAX=2
 
 EXPOSE ${PORT:-8800}
 

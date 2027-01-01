@@ -35,6 +35,12 @@ e2e:
 campaign:
 	$(PYTHON) -m sim campaign --matrix
 
+# Setup on a throwaway computer: clean install, then damaged files.
+# See tests/setup_harness/README.md.
+.PHONY: setup-harness
+setup-harness:
+	TTN_SETUP_HARNESS=1 $(PYTHON) -m pytest tests/setup_harness -q -rxX
+
 # What the chat interface does when the telescope misbehaves: the real MCP
 # surface against a real agent talking to a deliberately faulty ALPACA server.
 .PHONY: faults

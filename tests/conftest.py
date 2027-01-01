@@ -20,6 +20,9 @@ def _free_control_lock():
     lock = getattr(dash, "_control_lock", None) if dash is not None else None
     if lock is not None and hasattr(lock, "reset"):
         lock.reset()
+    idle = getattr(dash, "_idle_park", None) if dash is not None else None
+    if idle is not None and hasattr(idle, "reset"):
+        idle.reset()
     yield
 
 

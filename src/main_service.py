@@ -356,10 +356,14 @@ def _run_mcp_server() -> None:
         _setup_service_logging()
         # Logging must not reach stdout either; the file handler installed
         # above plus stderr is enough, and basicConfig would add a stdout one.
-        from telescope_mcp.local_server import build_server
-        server = build_server()
+        from telescope_mcp import lifecycle
 
-    server.run("stdio")
+    def _build():
+        with contextlib.redirect_stdout(sys.stderr):
+            from telescope_mcp.local_server import build_server
+            return build_server()
+
+    lifecycle.serve(_build)
 
 
 def _setup_service_logging() -> None:
