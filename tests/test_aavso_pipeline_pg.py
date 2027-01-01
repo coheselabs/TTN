@@ -121,10 +121,19 @@ def test_first_light_until_something_reportable_was_measured(cloud):
     assert not first_light.needs_first_light("n1")
 
 
-def test_a_new_telescope_gets_its_star_from_the_real_planner(cloud, caplog):
-    from cloud import registry
+def test_a_new_telescope_gets_its_star_from_the_real_planner(cloud, caplog,
+                                                            monkeypatch):
+    from cloud import conditions, nightly, registry
     from cloud.chorus import planner
     _, db, *_ = cloud
+    # An unanswered night only starts after the evening deadline, and a cloudy
+    # forecast holds it: pin both, or the result depends on when this runs.
+    # 20:00 at the node (UTC-5), with no forecast to be had.
+    evening = (datetime.now(timezone.utc) - timedelta(hours=5)).replace(
+        hour=20, minute=0) + timedelta(hours=5)
+    monkeypatch.setattr(nightly, "_now", lambda: evening)
+    monkeypatch.setattr(conditions, "fetch_astronomy_weather", lambda *a, **k: None)
+    monkeypatch.setattr(conditions, "fetch_weather", lambda *a, **k: None)
     now = datetime.now(timezone.utc).isoformat()
     _insert(db, "nodes", node_id="new", api_key="test-key", api_key_hash="x", latitude=40.9,
             longitude=-73.7, utc_offset_hours=-5, status="active", aperture_mm=50,
