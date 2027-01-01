@@ -46,7 +46,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-from src import aavso_webobs
+from src import aavso_session, aavso_webobs
 from src.shared_models import expand_env, is_exoplanet_name
 
 logger = logging.getLogger("aavso_submission")
@@ -81,6 +81,8 @@ def preflight(config: dict, *, cloud_connected: bool = False) -> dict:
     aavso_cfg = config.get("aavso") or {}
     if not isinstance(aavso_cfg, dict):
         aavso_cfg = {}
+
+    aavso_cfg = aavso_session.with_saved_session(aavso_cfg)
 
     observer_code = str(aavso_cfg.get("observer_code") or "").strip()
     username = str(expand_env(aavso_cfg.get("username", "")) or "").strip()
@@ -139,6 +141,9 @@ def preflight(config: dict, *, cloud_connected: bool = False) -> dict:
         )
     if problems:
         named = "; ".join(problems)
+        if "aavso.username/password" in problems and aavso_session.helper_app():
+            how = ("Sign in with the AAVSO sign-in window (node_aavso_signin); "
+                   "no file editing is needed for the sign-in. " + how)
         message = f"AAVSO research blocked — {named}. {how}"
     elif cloud_submits:
         message = "Ready. The network submits this node's observations to AAVSO."
@@ -170,7 +175,7 @@ def submit(measurement: dict, config: dict) -> dict:
     Never raises — returns a result dict with status="error" on failure so the
     caller can continue processing additional observations.
     """
-    aavso_cfg     = config.get("aavso", {})
+    aavso_cfg     = aavso_session.with_saved_session(config.get("aavso", {}))
     observer_code = aavso_cfg.get("observer_code", "").upper().strip()
     username      = expand_env(aavso_cfg.get("username", ""))
     password      = expand_env(aavso_cfg.get("password", ""))

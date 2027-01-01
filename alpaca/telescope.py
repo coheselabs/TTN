@@ -251,6 +251,21 @@ class Telescope:
             except Exception as exc:  # noqa: BLE001 - read is diagnostic only
                 out[attr] = None
                 out["errors"][attr] = str(exc)
+        # Best-effort mount mode / tracking rate / epoch diagnostics (#389).
+        _ALIGNMENT_MODES = {0: "alt_az", 1: "polar", 2: "german_polar"}
+        _TRACKING_RATES = {0: "sidereal", 1: "lunar", 2: "solar", 3: "king"}
+        _EQUATORIAL_SYSTEMS = {0: "other", 1: "topocentric", 2: "j2000", 3: "j2050", 4: "b1950"}
+        for attr, key, table in (
+            ("alignmentmode", "alignment_mode", _ALIGNMENT_MODES),
+            ("trackingrate", "tracking_rate", _TRACKING_RATES),
+            ("equatorialsystem", "equatorial_system", _EQUATORIAL_SYSTEMS),
+        ):
+            try:
+                raw_val = self._c._get(attr)
+                if isinstance(raw_val, int):
+                    out[key] = table.get(raw_val, str(raw_val))
+            except Exception:  # noqa: BLE001
+                pass
         return out
 
     def _read_mount_clock(self) -> dict:
@@ -297,7 +312,10 @@ class Telescope:
         verifies the result. This runs on automatic and manual syncs, so an
         ignored UTCDate update cannot leave the clock wrong all night.
         For a manual sync, ``ok`` requires a verified clock as well as successful
-        site writes.
+        site writes. Every sync carries a ``warning`` unless the clock was
+        read back in tolerance. ``clock_offset_before_s`` is the offset before
+        any write, and ``native_clock_sync`` says what became of the native
+        setter when ALPACA left the clock off (issue #261).
         """
         sent: dict = {}
         errors: dict = {}
@@ -350,6 +368,9 @@ class Telescope:
             readback = _read_back()
             offset = readback.get("clock_offset_s")
         native = getattr(self, "_native", None)
+        native_outcome = None
+        if native is None and _clock_is_off(offset):
+            native_outcome = "not_available"
         # Issue #261: a Seestar can accept UTCDate without moving its clock.
         # Recover through native control on every sync, not only manual ones,
         # or the automatic connect/slew sync leaves the mount wrong all night.
@@ -360,6 +381,7 @@ class Telescope:
                 native.set_utc_time()
             except Exception as exc:  # noqa: BLE001 - native control is fail-soft
                 logger.warning("Native Seestar clock sync failed: %s", exc)
+                native_outcome = "failed"
                 readback["warning"] = (
                     "The Seestar's clock is still off and the native time update "
                     "failed. Check the node log or set the time from the Seestar app.")
@@ -370,15 +392,18 @@ class Telescope:
                 readback.update(clock)
                 offset = clock["clock_offset_s"]
                 if offset is None:
+                    native_outcome = "unverified"
                     readback["warning"] = (
                         "The Seestar accepted the native time update, but its "
                         "clock could not be verified through ALPACA.")
                 elif abs(offset) > CLOCK_TOLERANCE_S:
+                    native_outcome = "ignored"
                     readback["warning"] = (
                         f"The Seestar accepted the native time update, but its "
                         f"clock is still {offset:+.1f} s off. Set the time from "
                         "the Seestar app and read it back again.")
                 else:
+                    native_outcome = "verified"
                     readback["clock_sync_method"] = "seestar_native"
         readback["sent"] = sent
         readback["put_errors"] = errors
@@ -395,10 +420,26 @@ class Telescope:
                     "Setting the time from the "
                     "Seestar app, or power-cycling the mount and syncing "
                     "again, may be needed.")
+            elif not readback["clock_corrected"] and "warning" not in readback:
+                readback["warning"] = (
+                    f"The mount refused the time update and its clock is still "
+                    f"{offset:+.1f} s off. Set the time from the Seestar app "
+                    "and read it back again.")
+            if not readback["clock_corrected"] and native_outcome == "not_available":
+                readback["warning"] += (
+                    " Native Seestar control is not attached, so the native "
+                    "time setter was not tried.")
         readback["ok"] = not critical and (
             not manual or readback.get("clock_corrected") is True)
-        if manual and offset is None:
+        if offset is None:
             readback.setdefault("warning", "The mount's clock could not be verified.")
+        readback["clock_offset_before_s"] = before
+        if native_outcome:
+            readback["native_clock_sync"] = native_outcome
+        if readback.get("clock_corrected") is not True:
+            logger.warning("Mount clock not verified: offset before=%ss after=%ss, "
+                           "native setter=%s", before, offset,
+                           native_outcome or "not tried")
         logger.info(
             "Mount site/time sync: lat=%.4f lon=%.4f elev=%s utc=%s -> device utc=%s "
             "offset=%ss%s",

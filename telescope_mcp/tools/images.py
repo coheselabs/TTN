@@ -141,7 +141,7 @@ def register(server, agent: AgentClient) -> None:
         """
         require_non_production(f"slew to {target_name} and start imaging")
         try:
-            agent.post("/api/imaging/run", {
+            reply = agent.post("/api/imaging/run", {
                 "target_name": target_name, "ra": ra_hours, "dec": dec_deg,
                 "exposure_s": float(exposure_s),
                 "duration_minutes": float(duration_minutes),
@@ -150,7 +150,10 @@ def register(server, agent: AgentClient) -> None:
         except ApiError as exc:
             return {"started": False,
                     "detail": f"Could not set up imaging: {exc.message}"}
+        # Issue #388: the person should hear this before the chat can stop.
+        note = reply.get("if_chat_stops") if isinstance(reply, dict) else None
         return {"started": True, "target": target_name,
+                **({"if_chat_stops": note} if note else {}),
                 "detail": (f"{target_name} is set. Research pauses for it and "
                            f"resumes afterwards. Check imaging_status, or ask "
                            f"for the stacked preview once frames come in.")}

@@ -178,6 +178,9 @@ class SafetyManager:
         self._park_condition = threading.Condition(self._lock)
         self._park_in_flight_count = 0
         self._park_owner_threads: frozenset = frozenset()  # idents running _emergency_park
+        #: Called with the stop reason before an emergency park is sent; it
+        #: returns a callable that takes the outcome (issue #384).
+        self.on_park: Optional[Callable[[str], Callable[[str], None]]] = None
         self._exit_after_park = False  # a nested signal deferred to the park
         self._park_refresh_pending = None
         self._stop_event     = threading.Event()
@@ -934,10 +937,16 @@ class SafetyManager:
 
         parked = False
         park_known = False  # True once the park command gave a definite answer
+        park_done = None
         try:
             if tel is None:
                 logger.error("SafetyManager: no telescope attached; park was not issued")
             else:
+                if self.on_park:
+                    try:
+                        park_done = self.on_park(reason)
+                    except Exception as exc:
+                        logger.warning("SafetyManager: on_park callback raised: %s", exc)
                 try:
                     logger.info("SafetyManager: sending park command to telescope…")
                     result = tel.park()
@@ -954,6 +963,12 @@ class SafetyManager:
                     # The mount may still have parked; leave parked state to
                     # the next atpark read instead of asserting False.
                     logger.error("SafetyManager: park command failed: %s", exc)
+                if park_done:
+                    try:
+                        park_done("failed" if not park_known else
+                                  "parked" if parked else PARK_TRACKING_STOPPED)
+                    except Exception as exc:
+                        logger.warning("SafetyManager: park record raised: %s", exc)
                 # Publish a confirmed outcome before the disconnect request.
                 with self._lock:
                     if (park_known and tel is self._tel

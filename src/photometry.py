@@ -314,6 +314,7 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
     _cfg_names = {str(tgt_cfg.get(k) or "").strip().casefold()
                   for k in ("name", "auid")} - {""}
     _hdr_obj = target_name.strip()
+    _file_obj = _target_name_from_filename(fits_path)
     if (_cfg_names and not tgt_cfg.get("_explicit") and _hdr_obj
             and not _hdr_obj.casefold().startswith("manual")
             and _hdr_obj.casefold() not in _cfg_names):
@@ -321,6 +322,17 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
             "Ignoring stale config photometry.target %r: FITS OBJECT=%r (issue #193)",
             tgt_cfg.get("name") or tgt_cfg.get("auid"), _hdr_obj)
         tgt_cfg = {}
+    elif (_cfg_names and not tgt_cfg.get("_explicit") and _file_obj
+          and _file_obj.casefold() not in _cfg_names):
+        # Filename explicitly names a different star (e.g. R Tri_01_... while
+        # config.yaml still holds RX And) — never attribute it to the stale
+        # standing target (issue #387).
+        logger.warning(
+            "Ignoring stale config photometry.target %r: filename %r names %r (issue #387)",
+            tgt_cfg.get("name") or tgt_cfg.get("auid"), os.path.basename(fits_path), _file_obj)
+        tgt_cfg = {}
+        if not _hdr_obj or _hdr_obj.casefold().startswith("manual"):
+            target_name = _file_obj
     elif (_cfg_names and not tgt_cfg.get("_explicit")
           and _hdr_obj.casefold() not in _cfg_names):
         # A placeholder OBJECT ("Manual RA 23.7322h") pointed far from the
@@ -367,6 +379,19 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
         return None, _rejection("target", "no_target_name",
                                 "no OBJECT in FITS header and no config target",
                                 fits_path)
+    # A live-stack coadd carries no RA/DEC when its field was never confirmed
+    # (issue #383). Take the named star's catalogue position and accept the
+    # frame only if a plate solve of its own pixels finds where it points.
+    require_solve = False
+    if (target_name and (ra_deg is None or dec_deg is None)
+            and header.get("STACKN")):
+        catalog = _vsp_target_position(
+            override_auid or target_name,
+            float(phot_cfg.get("vsp_timeout_s", 60) or 60))
+        if catalog:
+            ra_deg, dec_deg = catalog
+            require_solve = True
+
     if ra_deg is None or dec_deg is None:
         # Fallback 1: WCS reference coordinates already in the FITS header (#383).
         ra_deg = _coord(header.get("CRVAL1")) if ra_deg is None else ra_deg
@@ -410,6 +435,7 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
         search_radius=search_radius,
         pixel_scale=pixel_scale,
         force=force_solve,
+        require_solve=require_solve,
     )
     if not wcs_source:
         detail = dict(_LAST_WCS_ENSURE) if isinstance(_LAST_WCS_ENSURE, dict) else {}
@@ -1459,6 +1485,29 @@ def _mark_solved_wcs_source(fits_path: str, source: str) -> None:
 _STANDING_TARGET_MAX_SEP_DEG = 10.0
 
 
+_FITS_TARGET_PREFIX_RE = re.compile(
+    r"^(.+?)(?:_\d{2}_|_coadd\d+_|_recenter_retry_)", re.IGNORECASE
+)
+
+
+def _target_name_from_filename(fits_path: str) -> str:
+    """Extract a real target name prefix from a NodeAgent FITS filename, else "".
+
+    e.g. ``R Tri_01_fc7b3386f1_1798248960863290000.fits`` -> ``"R Tri"``.
+    Ignores generic prefixes like ``Manual ...`` or ``stack`` (issue #387).
+    """
+    base = os.path.basename(str(fits_path or ""))
+    m = _FITS_TARGET_PREFIX_RE.match(base)
+    if not m:
+        return ""
+    cand = m.group(1).replace("_", " ").strip()
+    if not cand:
+        return ""
+    low = cand.casefold()
+    if low.startswith("manual") or low in ("stack", "image", "frame", "light", "unknown"):
+        return ""
+    return cand
+
 def _standing_target_separation(tgt_cfg: dict, header_ra, header_dec) -> Optional[float]:
     """Degrees between a config target and a frame's RA/DEC headers, or None."""
     try:
@@ -1479,7 +1528,8 @@ def _ensure_wcs(fits_path: str, ra_deg: float, dec_deg: float,
                 search_radius: float = 10.0,
                 pixel_scale: Optional[float] = None,
                 force: bool = False,
-                pointing: Optional[tuple] = None) -> Optional[str]:
+                pointing: Optional[tuple] = None,
+                require_solve: bool = False) -> Optional[str]:
     """
     Ensure the FITS file has a valid WCS, plate-solving if needed.
 
@@ -1492,6 +1542,9 @@ def _ensure_wcs(fits_path: str, ra_deg: float, dec_deg: float,
               writes an onboard WCS whose alt-az astrometry can be off by tens of
               arcsec; forcing a fresh solve on each stack removes that error
               before comparison stars are cross-matched to pixels.
+    require_solve – only a plate solve counts: ra_deg/dec_deg are a catalogue
+              hint, so neither an unsolved header WCS nor the pointing
+              fallback is accepted (issue #383).
     """
     global _LAST_WCS_ENSURE
     _LAST_WCS_ENSURE = {"solver": solver, "force": bool(force)}
@@ -1509,7 +1562,9 @@ def _ensure_wcs(fits_path: str, ra_deg: float, dec_deg: float,
                         "telescope RA/DEC from header"
                     )
                     # fall through so _inject_pointing_wcs corrects CRVAL
-                elif _header_has_celestial_wcs(hdr) and _wcs_from_header(hdr) is not None:
+                elif (_header_has_celestial_wcs(hdr) and _wcs_from_header(hdr) is not None
+                      and (not require_solve or str(hdr.get("BS_WCS") or "")
+                           in {"solved_astrometry", "solved_astap"})):
                     logger.info("Celestial WCS already in FITS header — skipping plate solve")
                     provenance = str(hdr.get("BS_WCS") or "")
                     if provenance in {"solved_astrometry", "solved_astap"}:
@@ -1581,6 +1636,11 @@ def _ensure_wcs(fits_path: str, ra_deg: float, dec_deg: float,
     # telescope pointing + pixel scale (issue #134). Prefer configured scale;
     # default to Seestar S50 2.4"/px so AUID/target photometry can still place
     # VSP comps (quality will warn via wcs_source=pointing).
+    if require_solve:
+        logger.error("Plate solve failed (%s) and this frame has no pointing "
+                     "of its own — not inventing a WCS", astap_msg or "no solution")
+        _LAST_WCS_ENSURE["source"] = None
+        return None
     # The frame's own RA/DEC is where the telescope pointed; ra_deg/dec_deg
     # are the target's, only a solve hint.
     if pointing and pointing[0] is not None and pointing[1] is not None:
@@ -2862,6 +2922,26 @@ def _get_comparison_stars_file(
         })
     logger.info("File catalog %s: %d comparison stars", os.path.basename(path), len(comp_stars))
     return comp_stars
+
+
+def _vsp_target_position(star: str, timeout_s: float = 60.0) -> Optional[tuple]:
+    """(ra_deg, dec_deg) of a named star or AUID from AAVSO VSP, or None."""
+    try:
+        import requests
+        resp = requests.get(
+            "https://app.aavso.org/vsp/api/chart/",
+            params={"star": star, "fov": 60, "maglimit": 12, "format": "json"},
+            timeout=max(5.0, float(timeout_s)))
+        if resp.status_code != 200:
+            logger.warning("AAVSO VSP has no position for %r (HTTP %s)",
+                           star, resp.status_code)
+            return None
+        chart = resp.json()
+        return (_vsp_coord_to_deg(chart["ra"], is_ra=True),
+                _vsp_coord_to_deg(chart["dec"], is_ra=False))
+    except Exception as exc:
+        logger.warning("AAVSO VSP position lookup for %r failed: %s", star, exc)
+        return None
 
 
 def _vsp_coord_to_deg(s, is_ra: bool) -> float:

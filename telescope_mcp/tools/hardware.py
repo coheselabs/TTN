@@ -85,6 +85,9 @@ def register(server, agent: AgentClient) -> None:
 
         Telescope and camera connection, safety state and reason, whether
         photometry is running, queued frame count, and commissioning progress.
+        last_park and park_history say who or what parked the telescope or
+        closed the arm, and why; source "external" means this node sent no
+        such command. Read them before guessing why the scope is parked.
         Check telescope.arm_control ("cover", "telescope", or null) and
         arm_state (1 closed, 2 moving, 3 open) before promising arm moves.
         Also the running agent's version, build, app bundle, executable path
@@ -164,7 +167,11 @@ def register(server, agent: AgentClient) -> None:
 
     @server.tool(annotations=READ_ONLY)
     def node_safety() -> dict:
-        """Current safety verdict and why: sun position, weather, horizon mask."""
+        """Current safety verdict and why: sun position, weather, horizon mask.
+
+        last_park says who or what last parked the telescope, and why; it
+        stays after the safety stop that caused it has cleared.
+        """
         return agent.get("/api/safety")
 
     @server.tool(annotations=READ_ONLY)
@@ -316,6 +323,20 @@ def register(server, agent: AgentClient) -> None:
         """
         return agent.get("/api/aavso/check", timeout=120.0)
 
+    @server.tool()
+    def node_aavso_signin() -> dict:
+        """Open a window on the telescope's computer where the owner signs in
+        to AAVSO.
+
+        Use this when the AAVSO sign-in is missing, expired or failing. Do not
+        ask the owner to edit config.yaml or copy a cookie, and never ask for
+        their AAVSO password: they type it into that window themselves. The
+        window closes once the sign-in works; confirm with
+        node_aavso_signin_check. Nothing is uploaded or submitted. If
+        window_opened is false, pass on the message.
+        """
+        return agent.post("/api/aavso/signin", {}, timeout=60.0)
+
     @server.tool(annotations=READ_ONLY)
     def node_config() -> dict:
         """This node's parsed config.yaml.
@@ -443,7 +464,8 @@ def register(server, agent: AgentClient) -> None:
         """Turn sidereal tracking on or off.
 
         If clock_corrected is false in the result, the mount's clock is still
-        wrong: read warning and fix it before observing.
+        wrong: read warning and fix it before observing. If it is null, the
+        clock could not be read back, so do not call it synced.
         """
         require_non_production("change telescope tracking")
         return agent.post("/api/telescope/tracking", {"enabled": bool(enabled)})
@@ -471,7 +493,10 @@ def register(server, agent: AgentClient) -> None:
         unreadable, then reads them back with the clock offset.
         On a Seestar with native control enabled, a sync tries the native
         time setter if the ALPACA read-back still shows an offset (automatic
-        syncs do this too). Check clock_corrected and warning as well as ok.
+        syncs do this too). Check clock_corrected and warning as well as ok;
+        only clock_corrected true means the clock was verified.
+        clock_offset_before_s and clock_offset_s show whether the sync moved
+        the clock; native_clock_sync says what happened to the native setter.
         This also runs automatically on connect, schedule start, before
         slews and after tracking is enabled. It does not move the mount.
         """
@@ -776,7 +801,11 @@ def register(server, agent: AgentClient) -> None:
 
     @server.tool()
     def node_center_start(ra_hours: float, dec_deg: float) -> dict:
-        """Plate-solve and centre the telescope on given coordinates."""
+        """Plate-solve and centre the telescope on given coordinates.
+
+        Unlike node_slew, this checks against the sky where the telescope
+        really ended up. Follow it with node_center_status until it is done.
+        """
         require_non_production("centre the telescope")
         return agent.post("/api/center/run", {"ra": ra_hours, "dec": dec_deg},
                           timeout=120.0)
@@ -791,7 +820,10 @@ def register(server, agent: AgentClient) -> None:
         ``error_arcmin`` is arcminutes (issue #265). ``state`` is one of
         idle, running, cancelling or done, and ``phase`` says what the run is
         doing (starting, slewing, exposing, solving). ``error`` says why a run
-        stopped, including a correction that made the pointing error worse.
+        stopped, including a correction that made the pointing error worse or a
+        run that ended still off target. When ``result.success`` is false, do
+        not expose the target as if it were centred: tell the person how far off
+        it was and the next step ``error`` gives.
         """
         return agent.get("/api/center/status")
 
@@ -854,6 +886,12 @@ def register(server, agent: AgentClient) -> None:
 
         ``abort_latched`` is true while an abort holds unattended plans and
         interrupts; ``interrupts_queued`` counts interrupts waiting to run.
+
+        Each entry in ``items`` gets an ``outcome`` (observed, partial,
+        skipped, failed, cancelled, not_observed or not_run) once the run is
+        past it; for anything but observed, tell the person its ``reason``.
+        ``tracking_warning`` means a frame had trailed stars: say so and pass
+        on what it advises.
         """
         return agent.get("/api/schedule/status")
 
