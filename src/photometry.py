@@ -367,6 +367,19 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
         return None, _rejection("target", "no_target_name",
                                 "no OBJECT in FITS header and no config target",
                                 fits_path)
+    # A live-stack coadd carries no RA/DEC when its field was never confirmed
+    # (issue #383). Take the named star's catalogue position and accept the
+    # frame only if a plate solve of its own pixels finds where it points.
+    require_solve = False
+    if (target_name and (ra_deg is None or dec_deg is None)
+            and header.get("STACKN")):
+        catalog = _vsp_target_position(
+            override_auid or target_name,
+            float(phot_cfg.get("vsp_timeout_s", 60) or 60))
+        if catalog:
+            ra_deg, dec_deg = catalog
+            require_solve = True
+
     if ra_deg is None or dec_deg is None:
         logger.warning("No RA/Dec for target '%s' — skipping", target_name)
         return None, _rejection("target", "no_target_coords",
@@ -397,6 +410,7 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
         search_radius=search_radius,
         pixel_scale=pixel_scale,
         force=force_solve,
+        require_solve=require_solve,
     )
     if not wcs_source:
         detail = dict(_LAST_WCS_ENSURE) if isinstance(_LAST_WCS_ENSURE, dict) else {}
@@ -1466,7 +1480,8 @@ def _ensure_wcs(fits_path: str, ra_deg: float, dec_deg: float,
                 search_radius: float = 10.0,
                 pixel_scale: Optional[float] = None,
                 force: bool = False,
-                pointing: Optional[tuple] = None) -> Optional[str]:
+                pointing: Optional[tuple] = None,
+                require_solve: bool = False) -> Optional[str]:
     """
     Ensure the FITS file has a valid WCS, plate-solving if needed.
 
@@ -1479,6 +1494,9 @@ def _ensure_wcs(fits_path: str, ra_deg: float, dec_deg: float,
               writes an onboard WCS whose alt-az astrometry can be off by tens of
               arcsec; forcing a fresh solve on each stack removes that error
               before comparison stars are cross-matched to pixels.
+    require_solve – only a plate solve counts: ra_deg/dec_deg are a catalogue
+              hint, so neither an unsolved header WCS nor the pointing
+              fallback is accepted (issue #383).
     """
     global _LAST_WCS_ENSURE
     _LAST_WCS_ENSURE = {"solver": solver, "force": bool(force)}
@@ -1496,7 +1514,9 @@ def _ensure_wcs(fits_path: str, ra_deg: float, dec_deg: float,
                         "telescope RA/DEC from header"
                     )
                     # fall through so _inject_pointing_wcs corrects CRVAL
-                elif _header_has_celestial_wcs(hdr) and _wcs_from_header(hdr) is not None:
+                elif (_header_has_celestial_wcs(hdr) and _wcs_from_header(hdr) is not None
+                      and (not require_solve or str(hdr.get("BS_WCS") or "")
+                           in {"solved_astrometry", "solved_astap"})):
                     logger.info("Celestial WCS already in FITS header — skipping plate solve")
                     provenance = str(hdr.get("BS_WCS") or "")
                     if provenance in {"solved_astrometry", "solved_astap"}:
@@ -1568,6 +1588,11 @@ def _ensure_wcs(fits_path: str, ra_deg: float, dec_deg: float,
     # telescope pointing + pixel scale (issue #134). Prefer configured scale;
     # default to Seestar S50 2.4"/px so AUID/target photometry can still place
     # VSP comps (quality will warn via wcs_source=pointing).
+    if require_solve:
+        logger.error("Plate solve failed (%s) and this frame has no pointing "
+                     "of its own — not inventing a WCS", astap_msg or "no solution")
+        _LAST_WCS_ENSURE["source"] = None
+        return None
     # The frame's own RA/DEC is where the telescope pointed; ra_deg/dec_deg
     # are the target's, only a solve hint.
     if pointing and pointing[0] is not None and pointing[1] is not None:
@@ -2849,6 +2874,26 @@ def _get_comparison_stars_file(
         })
     logger.info("File catalog %s: %d comparison stars", os.path.basename(path), len(comp_stars))
     return comp_stars
+
+
+def _vsp_target_position(star: str, timeout_s: float = 60.0) -> Optional[tuple]:
+    """(ra_deg, dec_deg) of a named star or AUID from AAVSO VSP, or None."""
+    try:
+        import requests
+        resp = requests.get(
+            "https://app.aavso.org/vsp/api/chart/",
+            params={"star": star, "fov": 60, "maglimit": 12, "format": "json"},
+            timeout=max(5.0, float(timeout_s)))
+        if resp.status_code != 200:
+            logger.warning("AAVSO VSP has no position for %r (HTTP %s)",
+                           star, resp.status_code)
+            return None
+        chart = resp.json()
+        return (_vsp_coord_to_deg(chart["ra"], is_ra=True),
+                _vsp_coord_to_deg(chart["dec"], is_ra=False))
+    except Exception as exc:
+        logger.warning("AAVSO VSP position lookup for %r failed: %s", star, exc)
+        return None
 
 
 def _vsp_coord_to_deg(s, is_ra: bool) -> float:
