@@ -210,6 +210,10 @@ def main() -> None:
                              "registered with Claude, the command actually "
                              "starts, Claude restarted since -- and say which "
                              "link is broken")
+    parser.add_argument("--repair-config", default="", metavar="TEMPLATE",
+                        help="if config.yaml is damaged, save a copy, write a "
+                             "fresh one from TEMPLATE and exit (called by the "
+                             "installer)")
     parser.add_argument("--install-star-catalog", action="store_true",
                         help="install the bundled star catalog and exit "
                              "(called by the installer, which runs as root)")
@@ -248,6 +252,14 @@ def main() -> None:
         data_dir = pathlib.Path.cwd()
     _prepare_data_dir(data_dir)
     os.chdir(data_dir)
+
+    if args.repair_config:
+        from src.config_health import repair
+        saved = repair(pathlib.Path(args.repair_config))
+        if saved:
+            print(f"config.yaml was damaged. Wrote a fresh one; the old file "
+                  f"is saved as {saved.resolve()}")
+        return
 
     if args.doctor:
         from telescope_mcp.doctor import main as doctor_main

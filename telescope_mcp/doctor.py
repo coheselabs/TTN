@@ -37,6 +37,16 @@ def _result(name: str, ok: bool, detail: str, fix: str = "") -> dict:
             "fix": fix}
 
 
+def _damaged_settings() -> dict | None:
+    """The one fault that explains all the others, reported on its own."""
+    try:
+        from src import config_health
+        damaged = config_health.message()
+    except Exception:
+        return None
+    return _result("settings file", False, damaged) if damaged else None
+
+
 def _agent_running(base: str) -> dict:
     import urllib.request
     try:
@@ -62,7 +72,14 @@ def _registered(base: str = "") -> dict:
     if error:
         return _result("registered with Claude", False, error,
                        "Fix that file by hand, then run this again.")
-    entry = (data.get("mcpServers") or {}).get(register_client.SERVER_KEY)
+    servers = data.get("mcpServers")
+    if servers is not None and not isinstance(servers, dict):
+        # register() refuses this too, so nothing will put the entry back.
+        return _result("registered with Claude", False,
+                       f"'mcpServers' in {path} is not an object, so the "
+                       f"telescope cannot be added to it.",
+                       "Fix that file by hand, then run this again.")
+    entry = (servers or {}).get(register_client.SERVER_KEY)
     if not entry:
         return _result(
             "registered with Claude", False,
@@ -237,6 +254,10 @@ CHECK_NAMES = ("_agent_running", "_registered", "_command_starts",
 def run(agent_base: str = "") -> dict:
     """Walk the chain, stopping at the first broken link."""
     base = agent_base or os.environ.get("TELESCOPE_MCP_AGENT_BASE") or DEFAULT_AGENT_BASE
+    damaged = _damaged_settings()
+    if damaged:
+        return {"healthy": False, "checks": [damaged],
+                "summary": damaged["detail"]}
     results = []
     for name in CHECK_NAMES:
         check = globals()[name]

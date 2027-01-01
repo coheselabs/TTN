@@ -19,13 +19,15 @@ real telescope or touch production.
 ## The pass rule
 
 After the damage, setup either reaches "ready" or tells the person what is
-wrong, and running the installer again repairs it. Claude's config is not ours
+wrong, and running the installer again repairs it. A damaged `config.yaml` is
+saved as `config.yaml.damaged-<time>` before a fresh one is written. Claude's config is not ours
 to overwrite when it cannot be parsed; there it only has to be explained.
 
 ## Known failures
 
-Listed in `KNOWN` in `test_damaged_files.py` as strict expected failures. Fixing
-one makes its test fail until the entry is removed.
+None recorded. To record one before fixing it, mark its test
+`xfail(strict=True, raises=AssertionError)`, so that a fix turns it red until
+the mark is removed.
 
 ## Not covered
 

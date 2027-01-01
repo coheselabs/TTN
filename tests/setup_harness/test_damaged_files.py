@@ -76,34 +76,6 @@ CLAUDE = {
     "claude-read-only": (_chmod("claude_config", 0o400), True),
 }
 
-_UNPARSED = ("setup link returns a bare 500 and nothing names config.yaml")
-_KEPT = ("the installer keeps an existing config.yaml, so a damaged one survives")
-
-# "test_name[scenario]": why it fails today.
-KNOWN = {
-    "test_recovers_or_explains[config-empty]":
-        "setup says the node is still starting, for ever",
-    "test_recovers_or_explains[config-cut-off]": _UNPARSED,
-    "test_recovers_or_explains[config-wrong-shape]": _UNPARSED,
-    "test_recovers_or_explains[config-binary]": _UNPARSED,
-    "test_recovers_or_explains[config-unreadable]": _UNPARSED,
-    "test_reinstall_repairs[config-empty]": _KEPT,
-    "test_reinstall_repairs[config-cut-off]": _KEPT,
-    "test_reinstall_repairs[config-wrong-shape]": _KEPT,
-    "test_reinstall_repairs[config-binary]": _KEPT,
-    "test_claude_config_is_repaired_or_explained[claude-wrong-shape]":
-        "the doctor says the node will re-add the entry, but it refuses to",
-}
-
-
-@pytest.fixture(autouse=True)
-def _mark_known_failures(request):
-    reason = KNOWN.get(request.node.name)
-    if reason:
-        request.applymarker(pytest.mark.xfail(
-            reason=reason, strict=True, raises=AssertionError))
-
-
 @pytest.fixture
 def working(sandbox):
     assert sandbox.install().returncode == 0

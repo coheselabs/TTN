@@ -149,18 +149,19 @@ class Sandbox:
 
     # ── what the installer does ───────────────────────────────
     def seed_config(self) -> None:
-        """Like postinstall: copy the shipped template only if none exists."""
+        """Like postinstall: seed a missing config.yaml, repair a damaged one."""
         (self.data_dir / "data").mkdir(parents=True, exist_ok=True)
-        if self.config.exists():
-            self.config.chmod(0o600)  # postinstall resets this every time
-            return
         cfg = yaml.safe_load((REPO / "build" / "config.template.yaml").read_text())
         cfg["cloud"]["url"] = self.cloud
         # Never search for real telescopes; the guard would block it anyway.
         cfg["alpaca"]["discovery_port"] = free_udp_port()
         cfg["alpaca"]["discovery_timeout"] = 1
-        self.config.write_text(yaml.safe_dump(cfg))
-        self.config.chmod(0o600)
+        template = self.home / "config.template.yaml"
+        template.write_text(yaml.safe_dump(cfg))
+        if not self.config.exists():
+            self.config.write_text(template.read_text())
+        self.config.chmod(0o600)  # postinstall resets this every time
+        self.cli("--repair-config", str(template))
 
     def install(self) -> subprocess.CompletedProcess:
         """Install, or run the installer again over what is already there."""

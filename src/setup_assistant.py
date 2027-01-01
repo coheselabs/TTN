@@ -15,6 +15,7 @@ from pathlib import Path
 
 from flask import jsonify, request, send_from_directory
 
+from src import config_health
 from telescope_mcp import session_store
 from telescope_mcp.client import CloudClient
 from telescope_mcp.guest_link import FAILED, OWNED, link_guest
@@ -78,6 +79,7 @@ def register(app, *, telescope_state, load_config, cloud, set_observer,
             chatgpt = False
         client = client_factory()
         return jsonify({
+            "problem": config_health.message(),
             "telescope": telescope_state(),
             "location": {"latitude": lat or None, "longitude": lon or None},
             "linked": bool(session_store.load(expected_base=client.base)),
@@ -88,6 +90,10 @@ def register(app, *, telescope_state, load_config, cloud, set_observer,
 
     @app.route("/api/setup/link", methods=["POST"])
     def setup_link():
+        damaged = config_health.message()
+        if damaged:
+            return jsonify({"ok": False, "detail": damaged}), 409
+
         body = request.get_json(silent=True) or {}
         where = _valid_location(body.get("latitude"), body.get("longitude"))
         if where is None:

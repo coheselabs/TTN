@@ -99,6 +99,7 @@ h1:focus-visible{outline:none}
   <p>Close this any time.<br>Your place is kept.</p>
 </nav>
 <main>
+  <div class="status bad" id="problem" role="alert" hidden style="margin:0 0 24px"><i></i><span></span></div>
   <section data-step="0" hidden>
     <span class="kicker">Telescope Wi-Fi</span>
     <h1 tabindex="-1">Bring your telescope home.</h1>
@@ -370,6 +371,8 @@ h1:focus-visible{outline:none}
 
   function paint(s){
     var t=s.telescope;
+    status($('problem'),'bad',s.problem||'');
+    $('problem').hidden=!s.problem;
     var waited=!!searchSince&&Date.now()-searchSince>=SEARCH_MS;
     var missing=!t.connected&&!t.found.length&&(!!t.error||waited);
     if(t.connected) status($('scope'),'ok','Connected to '+(t.name||'your telescope')+'.');

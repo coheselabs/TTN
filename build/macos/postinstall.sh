@@ -161,6 +161,14 @@ if [ -f "${PLIST_DEST}" ]; then
 fi
 as_user killall TelescopeNetNode 2>/dev/null || true
 
+# ── Replace a damaged config.yaml, keeping a copy ─────────────────────────────
+# Only once the old node has stopped. A good file is left exactly as it is.
+if [ -f "${TEMPLATE}" ]; then
+    as_user "${APP_DIR}/Contents/MacOS/TelescopeNetNode" \
+        --repair-config "${TEMPLATE}" --data-dir "${DATA_DIR}" || \
+        echo "NOTE: could not check config.yaml."
+fi
+
 # ── Retire an old /Applications copy, when that needs no password ─────────────
 # Earlier packages installed system-wide. Nothing points at that copy any
 # more (the LaunchAgent and the Claude configs are rewritten below to use
