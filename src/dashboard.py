@@ -1299,6 +1299,69 @@ def _photometry_dead_letter_list() -> list[dict]:
         ]
 
 
+_PHOT_STEP_NEW_FRAME = (
+    "Take a new frame once the sky is clear and the telescope is focused on "
+    "the target, then enqueue the new file.")
+_PHOT_STEP_RECENTER = (
+    "Center the telescope on the target again, take a new frame, then enqueue "
+    "the new file.")
+# Stored reason_code -> (what it means, what to do). Codes that are not listed
+# are reported as they are, with _PHOT_STEP_NEW_FRAME.
+_PHOT_DEAD_LETTER_HELP = {
+    "plate_solve_failed": (
+        "the stars in the frame could not be matched to the sky",
+        _PHOT_STEP_NEW_FRAME),
+    "no_target_coords": (
+        "the file has no sky coordinates (RA/Dec)",
+        "Slew to the target by name, take a new frame, then enqueue the new "
+        "file."),
+    "no_target_name": (
+        "the file does not say which star it shows",
+        "Take a new frame of a named target, then enqueue the new file."),
+    "target_off_frame": ("the target is not in the frame", _PHOT_STEP_RECENTER),
+    "pointing_model_off": (
+        "the telescope was pointing away from the target", _PHOT_STEP_RECENTER),
+    "too_few_comparison_stars": (
+        "there are not enough comparison stars in the frame",
+        _PHOT_STEP_NEW_FRAME),
+    "comparison_stars_undetected": (
+        "the comparison stars do not show up in the frame",
+        _PHOT_STEP_NEW_FRAME),
+}
+
+
+def _photometry_dead_letter_refusal(fits_path: str, rec: dict) -> dict:
+    """Plain-language fields for a ``refused_dead_letter`` answer (issue #386).
+
+    The HTTP API returns these, and ``error`` is the sentence the MCP tool
+    shows. Read-only: it does not change when a frame may be retried.
+    """
+    name = os.path.basename(fits_path)
+    reason = str(rec.get("reason") or "no reason was recorded")
+    meaning, step = _PHOT_DEAD_LETTER_HELP.get(reason, ("", _PHOT_STEP_NEW_FRAME))
+    why = f"{meaning} [{reason}]" if meaning else reason
+    max_age_s = _phot_queue_max_age_s()
+    if max_age_s > 0:
+        left_s = max(0.0, float(rec.get("at") or 0) + max_age_s - time.time())
+        blocked = f"for up to {max(1, math.ceil(left_s / 3600.0))} more hour(s)"
+    else:
+        blocked = "until the block is cleared"
+    next_step = (
+        f"{step} To retry this same file after fixing the cause, first clear "
+        f"the block with node_photometry_queue_clear (dead_letter=true, "
+        f"match=\"{name}\") or POST /api/photometry/queue/clear with the same "
+        f"fields.")
+    return {
+        "error": (
+            f"{name} was not queued: photometry already failed on this file "
+            f"{int(rec.get('count', 0))} times, so it is refused {blocked}. "
+            f"Last failure: {why}. What to do: {next_step}"),
+        "reason": reason,
+        "attempts": int(rec.get("count", 0)),
+        "next_step": next_step,
+    }
+
+
 def _clear_photometry_dead_letter(match: str = "") -> int:
     m = str(match or "").strip().lower()
     with _phot_failures_lock:
@@ -9998,7 +10061,7 @@ def api_photometry_enqueue():
     with _state_lock:
         queued = _state["photometry"].get("queued", 0)
     if isinstance(enq_status, str) and enq_status.startswith(("refused", "dropped")):
-        return jsonify({
+        out = {
             "ok": False,
             "status": enq_status,
             "error": (
@@ -10008,7 +10071,12 @@ def api_photometry_enqueue():
             ),
             "path": abs_path,
             "queued": queued,
-        }), 409
+        }
+        if enq_status == "refused_dead_letter":
+            rec = _photometry_dead_lettered(_phot_key(abs_path))
+            if rec is not None:
+                out.update(_photometry_dead_letter_refusal(abs_path, rec))
+        return jsonify(out), 409
     logger.info(
         "Photometry enqueue requested: %s (queued=%s override=%r auid=%r)",
         abs_path, queued, override or None, override_auid or None,

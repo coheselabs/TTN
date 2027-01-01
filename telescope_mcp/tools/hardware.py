@@ -202,9 +202,9 @@ def register(server, agent: AgentClient) -> None:
         when FITS OBJECT is still ``Manual RA …`` so VSP gets a real star id
         (issue #89).
 
-        A name that differs from a star already in FITS OBJECT is refused, so
-        one star is not reported as another. Set ``allow_object_mismatch``
-        only after confirming both are the same star (an alias or its AUID).
+        A file that has failed photometry repeatedly is refused. The refusal
+        says why it failed and what to do next; tell the person both in plain
+        words.
         """
         body: dict = {"path": path}
         tn = (target_name or "").strip()
