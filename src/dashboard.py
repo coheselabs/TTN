@@ -6089,6 +6089,34 @@ def _run_imaging_block(target: Optional[dict] = None,
         # still a frame, and giving up here would waste the rest of the night.
         logger.info("Imaging: centring on %s failed (%s) — stacking anyway",
                     name, exc)
+    # Issue #382: a plate solve that shows the target outside the frame is not
+    # the "uncentred frame is still a frame" case. Stacking there would image
+    # another field under this target's name.
+    from alpaca.platesolve import TARGET_OUT_OF_FRAME_ARCMIN
+    with _center_lock:
+        missed = {}
+        if (_center_state.get("run_id") != run_before
+                and _center_state.get("target_ra_deg") == ra * 15.0
+                and _center_state.get("target_dec_deg") == dec):
+            missed = dict(_center_state.get("result") or {})
+    miss_arcmin = missed.get("error_arcmin")
+    if (not missed.get("success") and miss_arcmin is not None
+            and miss_arcmin > TARGET_OUT_OF_FRAME_ARCMIN):
+        msg = missed.get("message") or (
+            f"centering ended {miss_arcmin / 60.0:.1f}° from the target")
+        logger.warning("Imaging: %s is not in the frame — not stacking. %s",
+                       name, msg)
+        try:
+            with _device_lock:
+                _tel.park()
+        except Exception as park_exc:
+            logger.error("Imaging: could not park after missed target: %s", park_exc)
+        with _imaging_lock:
+            _imaging_state.update({"running": False, "error": msg})
+        _telemetry.event("imaging_failed", severity="warning",
+                         detail={"target": name, "error": msg[:300]})
+        return
+
     if provisional_slew:
         # The initial slew was only provisionally accepted (no visible move,
         # readback inside tolerance). Science stacking needs the field

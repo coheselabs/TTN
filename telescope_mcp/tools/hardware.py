@@ -773,7 +773,11 @@ def register(server, agent: AgentClient) -> None:
 
     @server.tool()
     def node_center_start(ra_hours: float, dec_deg: float) -> dict:
-        """Plate-solve and centre the telescope on given coordinates."""
+        """Plate-solve and centre the telescope on given coordinates.
+
+        Unlike node_slew, this checks against the sky where the telescope
+        really ended up. Follow it with node_center_status until it is done.
+        """
         require_non_production("centre the telescope")
         return agent.post("/api/center/run", {"ra": ra_hours, "dec": dec_deg},
                           timeout=120.0)
@@ -788,7 +792,10 @@ def register(server, agent: AgentClient) -> None:
         ``error_arcmin`` is arcminutes (issue #265). ``state`` is one of
         idle, running, cancelling or done, and ``phase`` says what the run is
         doing (starting, slewing, exposing, solving). ``error`` says why a run
-        stopped, including a correction that made the pointing error worse.
+        stopped, including a correction that made the pointing error worse or a
+        run that ended still off target. When ``result.success`` is false, do
+        not expose the target as if it were centred: tell the person how far off
+        it was and the next step ``error`` gives.
         """
         return agent.get("/api/center/status")
 
