@@ -3427,7 +3427,8 @@ def _compute_bjd_ex(header: dict, ra_deg: float, dec_deg: float,
     """
     Return (BJD_TDB, time_provenance) for the exposure mid-point.
 
-    Steps:
+    A stack (STACKN) is timed by DATE-AVG alone, which is already the mid-point;
+    without a readable one its time is unknown. For a single frame:
       1. Parse DATE-OBS (UTC, start of exposure by FITS convention).
       2. Shift to the exposure mid-point using EXPTIME/EXPOSURE/LIVETIME —
          for a stacked Seestar frame integrating for minutes, timestamping the
@@ -3493,11 +3494,12 @@ def _compute_bjd_ex(header: dict, ra_deg: float, dec_deg: float,
         "hjd_utc":     None,
     }
 
-    if untimed_stack:
+    # An unreadable DATE-AVG must not fall through to the current clock either.
+    if untimed_stack or (stack_mid and t is None):
         prov["time_ref"] = "coadd_timing_unavailable"
         prov["time_problem"] = (
-            "stack has no DATE-AVG, so its DATE-OBS is missing or is the export "
-            "time and the observation time is unknown (issue #366)")
+            "stack has no readable DATE-AVG, so the observation time is unknown "
+            "(issue #366)")
         prov["hjd_utc"] = None
         return 0.0, prov
 
@@ -3511,9 +3513,9 @@ def _compute_bjd_ex(header: dict, ra_deg: float, dec_deg: float,
     else:
         # Mid-exposure correction.  Per the FITS convention DATE-OBS marks the
         # start of the exposure; EXPTIME (or EXPOSURE/LIVETIME) is taken as the
-        # total integration of the frame, which for a live stack is the
-        # accumulated exposure.  Disable via photometry.bjd_midpoint_correction
-        # for devices whose DATE-OBS is already the mid- or end-point.
+        # length of the frame.  A stack's DATE-AVG is not shifted.  Disable via
+        # photometry.bjd_midpoint_correction for devices whose DATE-OBS is
+        # already the mid- or end-point.
         midpoint = bool(config.get("photometry", {})
                         .get("bjd_midpoint_correction", True))
         exptime = None
