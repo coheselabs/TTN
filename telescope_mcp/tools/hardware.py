@@ -201,6 +201,10 @@ def register(server, agent: AgentClient) -> None:
         Pass ``target_name`` (e.g. ``SS Cyg``) or ``auid`` (e.g. ``000-BCP-220``)
         when FITS OBJECT is still ``Manual RA …`` so VSP gets a real star id
         (issue #89).
+
+        A file that has failed photometry repeatedly is refused. The refusal
+        says why it failed and what to do next; tell the person both in plain
+        words.
         """
         body: dict = {"path": path}
         tn = (target_name or "").strip()

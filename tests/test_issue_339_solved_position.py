@@ -87,6 +87,7 @@ def test_orientation_reaches_node_photometry(tmp_path, monkeypatch, override):
         "target": {"ra_deg": 16.0, "dec_deg": 41.0, **override}}})
     assert rejection["reason_code"] == "pointing_model_off"
     assert ("vsp_id" in rejection["detail"]) is bool(override)
+    assert "azimuth_error_deg" in rejection["detail"]
 
     monkeypatch.setitem(dashboard._state["photometry"], "last_rejection",
                         rejection)

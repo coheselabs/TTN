@@ -1307,6 +1307,69 @@ def _photometry_dead_letter_list() -> list[dict]:
         ]
 
 
+_PHOT_STEP_NEW_FRAME = (
+    "Take a new frame once the sky is clear and the telescope is focused on "
+    "the target, then enqueue the new file.")
+_PHOT_STEP_RECENTER = (
+    "Center the telescope on the target again, take a new frame, then enqueue "
+    "the new file.")
+# Stored reason_code -> (what it means, what to do). Codes that are not listed
+# are reported as they are, with _PHOT_STEP_NEW_FRAME.
+_PHOT_DEAD_LETTER_HELP = {
+    "plate_solve_failed": (
+        "the stars in the frame could not be matched to the sky",
+        _PHOT_STEP_NEW_FRAME),
+    "no_target_coords": (
+        "the file has no sky coordinates (RA/Dec)",
+        "Slew to the target by name, take a new frame, then enqueue the new "
+        "file."),
+    "no_target_name": (
+        "the file does not say which star it shows",
+        "Take a new frame of a named target, then enqueue the new file."),
+    "target_off_frame": ("the target is not in the frame", _PHOT_STEP_RECENTER),
+    "pointing_model_off": (
+        "the telescope was pointing away from the target", _PHOT_STEP_RECENTER),
+    "too_few_comparison_stars": (
+        "there are not enough comparison stars in the frame",
+        _PHOT_STEP_NEW_FRAME),
+    "comparison_stars_undetected": (
+        "the comparison stars do not show up in the frame",
+        _PHOT_STEP_NEW_FRAME),
+}
+
+
+def _photometry_dead_letter_refusal(fits_path: str, rec: dict) -> dict:
+    """Plain-language fields for a ``refused_dead_letter`` answer (issue #386).
+
+    The HTTP API returns these, and ``error`` is the sentence the MCP tool
+    shows. Read-only: it does not change when a frame may be retried.
+    """
+    name = os.path.basename(fits_path)
+    reason = str(rec.get("reason") or "no reason was recorded")
+    meaning, step = _PHOT_DEAD_LETTER_HELP.get(reason, ("", _PHOT_STEP_NEW_FRAME))
+    why = f"{meaning} [{reason}]" if meaning else reason
+    max_age_s = _phot_queue_max_age_s()
+    if max_age_s > 0:
+        left_s = max(0.0, float(rec.get("at") or 0) + max_age_s - time.time())
+        blocked = f"for up to {max(1, math.ceil(left_s / 3600.0))} more hour(s)"
+    else:
+        blocked = "until the block is cleared"
+    next_step = (
+        f"{step} To retry this same file after fixing the cause, first clear "
+        f"the block with node_photometry_queue_clear (dead_letter=true, "
+        f"match=\"{name}\") or POST /api/photometry/queue/clear with the same "
+        f"fields.")
+    return {
+        "error": (
+            f"{name} was not queued: photometry already failed on this file "
+            f"{int(rec.get('count', 0))} times, so it is refused {blocked}. "
+            f"Last failure: {why}. What to do: {next_step}"),
+        "reason": reason,
+        "attempts": int(rec.get("count", 0)),
+        "next_step": next_step,
+    }
+
+
 def _clear_photometry_dead_letter(match: str = "") -> int:
     m = str(match or "").strip().lower()
     with _phot_failures_lock:
@@ -2951,6 +3014,9 @@ _DRIFT_READOUT_TOLERANCE_DEG = 0.05
 # faster change is something moving the mount, not a failure to track.
 _DRIFT_MIN_MOVE_DEG = 0.5
 _DRIFT_MIN_RATE_DEG_PER_MIN = 0.05
+# Until this long has passed, a small movement proves nothing: the slowest drift
+# looked for has not yet covered _DRIFT_MIN_MOVE_DEG.
+_DRIFT_SETTLE_S = 60.0 * _DRIFT_MIN_MOVE_DEG / _DRIFT_MIN_RATE_DEG_PER_MIN
 _DRIFT_MAX_RATE_DEG_PER_MIN = 0.5
 # A frame queued long after its exposure cannot be matched to a mount state.
 _DRIFT_MAX_QUEUE_LAG_S = 180.0
@@ -2970,8 +3036,9 @@ def _separation_deg(ra1_hours: float, dec1_deg: float,
 
 def _solved_frame_sample(fits_path: str, rejection: dict) -> Optional[dict]:
     """The solved centre, capture time and mount state of one frame, or None."""
-    ra = rejection.get("solved_ra_hours")
-    dec = rejection.get("solved_dec_deg")
+    detail = rejection.get("detail") or {}
+    ra = detail.get("solved_ra_hours")
+    dec = detail.get("solved_dec_deg")
     if ra is None or dec is None:
         return None
     with _frame_tracking_lock:
@@ -3038,19 +3105,38 @@ def _check_sky_drift(fits_path: str, rejection: dict) -> Optional[dict]:
         gap = sample["at"] - ref["at"]
         if abs(gap) < _DRIFT_MIN_GAP_S:
             return None  # keep the older frame as the longer baseline
-        _drift_reference = sample
         if not 0 < gap <= _DRIFT_MAX_GAP_S:
+            _drift_reference = sample
             return None
         moved = _separation_deg(
             ref["solved_ra_hours"], ref["solved_dec_deg"],
             sample["solved_ra_hours"], sample["solved_dec_deg"])
+        if moved < _DRIFT_MIN_MOVE_DEG and gap < _DRIFT_SETTLE_S:
+            # Frames a minute or two apart: keep the older one, or a steady
+            # drift never adds up to enough to be seen.
+            return None
+        _drift_reference = sample
         rate = moved / (gap / 60.0)
         if not (moved >= _DRIFT_MIN_MOVE_DEG and _DRIFT_MIN_RATE_DEG_PER_MIN
                 <= rate <= _DRIFT_MAX_RATE_DEG_PER_MIN):
             with _state_lock:
                 _state["telescope"]["sky_drift"] = None
             return None
+        # The same frame may show why: altitude right, compass bearing wrong.
+        azimuth_off = (rejection.get("detail") or {}).get("azimuth_error_deg")
+        if azimuth_off is None:
+            cause = (
+                "It is not tracking the sky, so a slew or mount sync is "
+                "unlikely to hold. Check the telescope in the Seestar app or "
+                "restart it.")
+        else:
+            cause = (
+                f"Its compass direction is {abs(azimuth_off):.0f}° off, so it "
+                "follows the target at the wrong bearing and the field slides. "
+                "A slew or mount sync is unlikely to hold. Restart the "
+                "telescope and run the compass calibration in its own app.")
         result = {
+            "azimuth_error_deg": azimuth_off,
             "moved_deg": round(moved, 3),
             "over_s": round(gap),
             "rate_deg_per_min": round(rate, 3),
@@ -3063,9 +3149,7 @@ def _check_sky_drift(fits_path: str, rejection: dict) -> Optional[dict]:
             "message": (
                 f"The sky is moving under the telescope: solved frames moved "
                 f"{moved:.2f}° in {gap / 60.0:.1f} min ({rate:.2f}°/min) while "
-                "the mount reported tracking and an unchanged position. It is "
-                "not tracking the sky, so a slew or mount sync is unlikely to "
-                "hold. Check the telescope in the Seestar app or restart it."),
+                f"the mount reported tracking and an unchanged position. {cause}"),
         }
         logger.warning("%s", result["message"])
         with _state_lock:
@@ -3078,6 +3162,7 @@ def _check_sky_drift(fits_path: str, rejection: dict) -> Optional[dict]:
                 "sky_drift_while_tracking", severity="warning",
                 detail={k: result[k] for k in
                         ("moved_deg", "over_s", "rate_deg_per_min",
+                         "azimuth_error_deg",
                          "solved_from", "solved_to", "mount_from", "mount_to")})
         return result
     except Exception as exc:  # noqa: BLE001 - diagnostics must never block photometry
@@ -3204,8 +3289,10 @@ def _run_photometry_bg(fits_path: str, target_name: str | None = None,
         if rejection:
             drift = _check_sky_drift(fits_path, rejection)
             if drift:
-                rejection["message"] = (
-                    f"{rejection.get('message', '')} {drift['message']}".strip())
+                said = str(rejection.get("message") or "").strip()
+                if said and said[-1] not in ".!?)":
+                    said += "."
+                rejection["message"] = f"{said} {drift['message']}".strip()
         elif result:
             with _state_lock:
                 _state["telescope"]["sky_drift"] = None
@@ -9867,12 +9954,39 @@ def api_photometry_queue_clear():
     return jsonify(out)
 
 
+def _enqueue_object_conflict(fits_path: str, *names: str) -> str:
+    """The frame's OBJECT when it names a different star than *names*, else "".
+
+    Issue #387: an enqueue override replaces OBJECT in the measurement, so a
+    wrong name reports one star's brightness as another's. An empty or
+    ``Manual …`` OBJECT names no star and takes the caller's (issue #89).
+    """
+    def _key(value: str) -> str:
+        return "".join(c for c in value.casefold() if c.isalnum())
+
+    try:
+        from astropy.io import fits as _fits
+        with _fits.open(fits_path, memmap=False,
+                        ignore_missing_simple=True) as hdul:
+            obj = str(hdul[0].header.get("OBJECT", "")).strip()
+    except Exception:
+        return ""  # unreadable: the pipeline rejects it without measuring
+    wanted = {_key(n) for n in names if n}
+    if (not wanted or not _key(obj) or obj.casefold().startswith("manual")
+            or _key(obj) in wanted):
+        return ""
+    return obj
+
+
 @app.route("/api/photometry/enqueue", methods=["POST"])
 def api_photometry_enqueue():
     """Enqueue a FITS path (typically under fits_export/) for photometry.
 
     Manual frames are written to fits_export/ while the Seestar watcher looks
     at MyWorks — this MCP/API path feeds them into the queue (issue #70).
+
+    A ``target_name`` / ``auid`` that differs from a star named in OBJECT is
+    refused unless ``allow_object_mismatch`` is true (issue #387).
     """
     data = request.get_json(force=True, silent=True) or {}
     raw = str(data.get("path") or data.get("fits_path") or "").strip()

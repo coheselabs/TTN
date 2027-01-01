@@ -19,6 +19,7 @@ import numpy as np
 from astropy.io import fits
 
 import src.dashboard as dash
+from src.photometry import _rejection
 
 
 class SkyDriftTest(unittest.TestCase):
@@ -37,7 +38,8 @@ class SkyDriftTest(unittest.TestCase):
         self.event = patcher.start()
         self.addCleanup(patcher.stop)
 
-    def _check(self, minute, solved_ra, solved_dec=43.586, queue_lag_s=2.0):
+    def _check(self, minute, solved_ra, solved_dec=43.586, queue_lag_s=2.0,
+               **detail):
         """Queue a frame exposed *minute* minutes in, then check its solve."""
         self.count += 1
         path = os.path.join(self.tmp.name, f"f{self.count}.fits")
@@ -48,8 +50,10 @@ class SkyDriftTest(unittest.TestCase):
         hdu.writeto(path)
         with patch.object(dash.time, "time", return_value=observed + queue_lag_s):
             dash._record_frame_tracking(path)
-        return dash._check_sky_drift(
-            path, {"solved_ra_hours": solved_ra, "solved_dec_deg": solved_dec})
+        # Built as the pipeline builds it: the solve is nested under "detail".
+        return dash._check_sky_drift(path, _rejection(
+            "field", "pointing_model_off", "Off.", path,
+            solved_ra_hours=solved_ra, solved_dec_deg=solved_dec, **detail))
 
     def test_drift_with_fixed_readout_is_reported(self):
         self.assertIsNone(self._check(0, 18.70))
@@ -79,6 +83,26 @@ class SkyDriftTest(unittest.TestCase):
         self._check(0, 18.70)
         self.assertIsNone(self._check(0.5, 18.70 + 0.5 * 0.25 / 15))
         self.assertEqual(self._check(4, 18.70 + 4 * 0.25 / 15)["over_s"], 240)
+
+    def test_frames_a_minute_apart_still_add_up(self):
+        """0.18 deg/min moves under 0.5 deg between neighbouring frames."""
+        reports = [self._check(m, 18.70 + m * 0.25 / 15) for m in range(6)]
+        self.assertEqual(reports[:3], [None, None, None])
+        self.assertEqual(reports[3]["over_s"], 180)
+
+    def test_a_long_steady_stretch_moves_the_baseline_on(self):
+        for minute in range(0, 13, 2):
+            self.assertIsNone(self._check(minute, 18.70))
+        self.assertGreater(dash._drift_reference["at"], self.now - 3600)
+
+    def test_lost_north_is_named_instead_of_tracking(self):
+        self._check(0, 18.70, azimuth_error_deg=134.2)
+        drift = self._check(10, 18.70 + 10 * 0.25 / 15,
+                            azimuth_error_deg=134.2)
+        self.assertIn("compass direction is 134° off", drift["message"])
+        self.assertNotIn("not tracking", drift["message"])
+        self.assertEqual(
+            self.event.call_args.kwargs["detail"]["azimuth_error_deg"], 134.2)
 
     def test_slew_between_frames_is_not_compared(self):
         self._check(0, 18.70)

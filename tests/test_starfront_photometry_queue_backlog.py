@@ -20,6 +20,7 @@ import tempfile
 import threading
 import time
 import unittest
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import src.dashboard as dash
@@ -275,6 +276,63 @@ class DeadLetterTest(_Base):
             dash._record_photometry_outcome(p, False, "x")
         dash._phot_failures[os.path.realpath(p)]["at"] = time.time() - 13 * 3600
         self.assertEqual(dash._enqueue_photometry(p), "queued")
+
+    def test_api_refusal_says_why_and_what_to_do(self):
+        """Issue #386: a bare "refused_dead_letter" told a beginner nothing."""
+        client = dash.app.test_client()
+        p = _touch(os.path.join(self.tonight, "RX And_01.fits"))
+        for _ in range(dash._PHOT_MAX_ATTEMPTS):
+            dash._record_photometry_outcome(p, False, "no_target_coords")
+        resp = client.post("/api/photometry/enqueue", json={"path": p})
+        self.assertEqual(resp.status_code, 409)
+        body = resp.get_json()
+        self.assertEqual(body["status"], "refused_dead_letter")
+        self.assertEqual(body["reason"], "no_target_coords")
+        self.assertEqual(body["attempts"], dash._PHOT_MAX_ATTEMPTS)
+        self.assertIn("take a new frame", body["next_step"])
+        for text in ("RX And_01.fits", "no sky coordinates", "no_target_coords",
+                     "more hour(s)", body["next_step"]):
+            self.assertIn(text, body["error"])
+
+    def test_refusal_keeps_unlisted_reason_and_no_expiry(self):
+        with patch.object(dash, "_phot_queue_max_age_s", return_value=0.0):
+            out = dash._photometry_dead_letter_refusal(
+                "/x/a.fits", {"count": 2, "reason": "crashed: boom", "at": 0})
+        self.assertIn("Last failure: crashed: boom.", out["error"])
+        self.assertIn("until the block is cleared", out["error"])
+        self.assertIn("Take a new frame", out["next_step"])
+
+    def test_mcp_enqueue_error_carries_reason_and_next_step(self):
+        from telescope_mcp.client import AgentClient, ApiError
+        from telescope_mcp.tools import hardware
+
+        tools = {}
+
+        class _Server:
+            def tool(self, **_kw):
+                return lambda fn: tools.setdefault(fn.__name__, fn)
+
+        flask_client = dash.app.test_client()
+
+        class _Session:
+            def request(self, method, url, *, data=None, headers=None, **_kw):
+                r = flask_client.open(url[len("http://node"):], method=method,
+                                      data=data, headers=headers)
+                return SimpleNamespace(status_code=r.status_code,
+                                       text=r.get_data(as_text=True))
+
+        agent = AgentClient(base="http://node", client_id="test")
+        agent._session = _Session()
+        hardware.register(_Server(), agent)
+        p = _touch(os.path.join(self.tonight, "RX And_02.fits"))
+        for _ in range(dash._PHOT_MAX_ATTEMPTS):
+            dash._record_photometry_outcome(p, False, "plate_solve_failed")
+        with self.assertRaises(ApiError) as caught:
+            tools["node_photometry_enqueue"](path=p)
+        message = str(caught.exception)
+        self.assertIn("HTTP 409", message)
+        self.assertIn("plate_solve_failed", message)
+        self.assertIn("What to do: Take a new frame", message)
 
     def test_run_photometry_bg_reports_outcome(self):
         with patch("src.photometry.run_pipeline_ex",
