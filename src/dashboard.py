@@ -1590,6 +1590,7 @@ def _phot_worker() -> None:
 _sched_lock = threading.Lock()
 _sched_state: dict = {
     "running":         False,
+    "tracking_warning": None,  # trailed stars seen this run (issue #389)
     "cancelled":       False,
     "current_idx":    -1,
     "current_target":  "",
@@ -2825,6 +2826,27 @@ _TRAIL_EVENT_INTERVAL_S = 600.0
 _trail_last_event_mono: Optional[float] = None
 
 
+def _trailing_advice(clock_offset_s) -> str:
+    """What the owner can do about trails while the mount says it tracks.
+
+    Issue #389: a 5 s frame trailed too and the clock read correct, so neither
+    "use shorter exposures" nor "check the clock" helped that night.
+    """
+    physical = ("Stop the run, check that the tripod is firm and level and "
+                "nothing is snagging the scope, restart the telescope, redo "
+                "its level/compass (or polar) setup in its own app, then take "
+                "a 10 s test frame before observing again.")
+    if not isinstance(clock_offset_s, (int, float)):
+        return ("Check the mount's clock and site (node_mount_site_time). If "
+                "they are right: " + physical)
+    if abs(clock_offset_s) > CLOCK_TOLERANCE_S:
+        return (f"Its clock was {clock_offset_s:+.1f} s off at the last check: "
+                "fix the mount's clock and site (node_mount_site_time), then "
+                "take a test frame.")
+    return ("Its clock read correct at the last check, so the clock is "
+            "unlikely to be the cause. " + physical)
+
+
 def _check_frame_trailing(fits_path: str) -> Optional[dict]:
     """Issue #261: notice when stars trail while the mount reports tracking.
 
@@ -2869,11 +2891,7 @@ def _check_frame_trailing(fits_path: str) -> Optional[dict]:
             result["message"] = (
                 f"Stars are trailed (elongation {elongation:.1f}) in a "
                 f"{exposure:g} s frame while the mount reports tracking: it is "
-                "not actually tracking. Check the mount's clock and site "
-                "(node_mount_site_time)"
-                + (f"; its clock was {offset:+.1f} s off at the last check"
-                   if isinstance(offset, (int, float)) else "")
-                + ". Shorter exposures stay usable until it is fixed.")
+                "not actually tracking. " + _trailing_advice(offset))
             logger.warning("%s", result["message"])
             now = time.monotonic()
             if (_trail_last_event_mono is None
@@ -12163,6 +12181,9 @@ def _run_schedule_observation(idx: int, item: dict) -> None:
                     ra_deg=float(ra) * 15.0,
                     dec_deg=float(dec),
                 )
+                # Issue #389: say at the first frame that stars are trailed.
+                if frame == 1:
+                    _check_item_tracking(fits_save_path, target)
 
         try:
             _pier_cam_pause.set()
@@ -12355,6 +12376,96 @@ def _aavso_research_block_reason(source: str = "manual") -> Optional[str]:
     return str(pf.get("message") or "AAVSO research blocked — fix aavso config.")
 
 
+def _check_item_tracking(fits_path: str, target: str) -> None:
+    """Check an item's first frame for trails as soon as it is on disk (#389).
+
+    The photometry queue checks every frame, but it can run long after the
+    exposure and its result never reached the schedule status.
+    """
+    result = _check_frame_trailing(fits_path)
+    if not result or not result.get("trailed"):
+        return
+    message = result.get("message") or (
+        f"Stars are trailed (elongation {result.get('elongation')}) and the "
+        "mount does not report tracking: check that tracking is on.")
+    warning = f"{target}: {message}"[:600]
+    logger.warning("Schedule: %s", warning)
+    with _sched_lock:
+        _sched_state["current_tracking_warning"] = warning
+        _sched_state["tracking_warning"] = warning
+
+
+def _run_schedule_item(idx: int, item: dict) -> None:
+    """Run a planned item and keep what happened to it in the status (#389).
+
+    The ``current_*`` fields are overwritten by the next item, so a target
+    that was skipped left no trace and the run just showed as done.
+    """
+    with _sched_lock:
+        _sched_state.update({
+            "frames_completed": 0, "current_item_outcome": "",
+            "current_failure_reason": "", "current_tracking_warning": "",
+        })
+    error = ""
+    try:
+        _run_schedule_observation(idx, item)
+    except Exception as exc:
+        error = str(exc) or type(exc).__name__
+        raise
+    finally:
+        with _sched_lock:
+            frames = int(_sched_state.get("frames_completed") or 0)
+            outcome = _sched_state.get("current_item_outcome") or ""
+            reason = error or _sched_state.get("current_failure_reason") or ""
+            warning = _sched_state.get("current_tracking_warning") or ""
+            cancelled = bool(_sched_state.get("cancelled"))
+        short = (item.get("observation_mode") != "time_series"
+                 and frames < int(item.get("expCount", 1) or 1))
+        if error or outcome in ("skipped", "failed", "cancelled") or short:
+            if cancelled and not reason:
+                reason = "the run was cancelled or aborted"
+            if frames:
+                outcome = "partial"
+            elif outcome not in ("skipped", "failed", "cancelled"):
+                outcome = "failed" if error else "not_observed"
+        else:
+            outcome = "observed" if frames else "not_observed"
+        if outcome != "observed" and not reason:
+            reason = "no frames were taken; check node_logs"
+        _record_item_outcome(idx, item, outcome, reason, frames, warning)
+
+
+def _record_item_outcome(idx: int, item: dict, outcome: str, reason: str = "",
+                         frames: int = 0, warning: str = "") -> None:
+    target = str(item.get("target", "Unknown"))
+    reason = "" if outcome == "observed" else str(reason)[:500]
+    with _sched_lock:
+        entries = list(_sched_state.get("items") or [])
+        if 0 <= idx < len(entries):
+            entry = dict(entries[idx], outcome=outcome, reason=reason,
+                         frames_taken=frames)
+            if warning:
+                entry["tracking_warning"] = warning
+            entries[idx] = entry
+            _sched_state["items"] = entries
+    if outcome != "observed":
+        logger.warning("Schedule: %s %s — %s", target,
+                       outcome.replace("_", " "), reason)
+        _telemetry.event("schedule_item_not_observed", severity="warning",
+                         target=target,
+                         detail={"outcome": outcome, "reason": reason[:300],
+                                 "frames_taken": frames})
+
+
+def _record_unrun_items(items: list, reason: str) -> None:
+    """Say why the items a run never reached were not observed (#389)."""
+    with _sched_lock:
+        entries = list(_sched_state.get("items") or [])
+    for idx, item in enumerate(items):
+        if idx < len(entries) and not entries[idx].get("outcome"):
+            _record_item_outcome(idx, item, "not_run", reason)
+
+
 def _run_schedule_bg(items: list, source: str = "manual",
                      wait_for_dark: bool = False) -> Optional[str]:
     """Background thread: slew + expose for each scheduled observation.
@@ -12371,6 +12482,7 @@ def _run_schedule_bg(items: list, source: str = "manual",
                 "running": False, "cancelled": False,
                 "current_idx": -1, "current_target": "",
                 "current_phase": "blocked_aavso",
+                "tracking_warning": None,
                 "current_frame": 0, "total_frames": 0,
                 "frames_completed": 0,
                 "completed": 0, "total": len(items), "error": blocked,
@@ -12413,6 +12525,7 @@ def _run_schedule_bg(items: list, source: str = "manual",
                 "completed": 0, "total": len(items), "error": None,
                 "source": source,
                 "started_at": time.time(),
+                "tracking_warning": None,
                 "items": [
                     {
                         "target":    it.get("target", "Unknown"),
@@ -12440,6 +12553,8 @@ def _run_schedule_bg(items: list, source: str = "manual",
                              "wait_for_dark": wait_for_dark})
 
     if wait_for_dark and not _wait_for_darkness():
+        _record_unrun_items(items, "cancelled, or darkness never came, "
+                                   "while waiting for dark")
         with _sched_lock:
             cancelled = _sched_state["cancelled"]
             _sched_state["running"] = False
@@ -12457,6 +12572,7 @@ def _run_schedule_bg(items: list, source: str = "manual",
                   or "tonight intent says stop")
         logger.info("Schedule: not preparing mount — tonight intent says stop (%s)",
                     reason)
+        _record_unrun_items(items, f"stood down: {reason}")
         with _sched_lock:
             _sched_state["running"] = False
             _sched_state["current_phase"] = "stood_down"
@@ -12487,6 +12603,7 @@ def _run_schedule_bg(items: list, source: str = "manual",
                   or _tonight_intent().get("status")
                   or "cancelled or stood down")
         logger.info("Schedule: skipping mount prep after wait (%s)", reason)
+        _record_unrun_items(items, f"not started: {reason}")
         with _sched_lock:
             cancelled = _sched_state["cancelled"] or not _tonight_allows_observing()
             _sched_state["running"] = False
@@ -12517,6 +12634,7 @@ def _run_schedule_bg(items: list, source: str = "manual",
                 held = f"{holder} is driving the scope"
         if held:
             logger.info("Schedule: not preparing mount after wait (%s)", held)
+            _record_unrun_items(items, held)
             with _sched_lock:
                 _sched_state["running"] = False
                 _sched_state["current_phase"] = (
@@ -12529,6 +12647,7 @@ def _run_schedule_bg(items: list, source: str = "manual",
 
     _sched_prepare_mount()
 
+    stop_reason = ""  # why the loop ended with items still to run
     gap_fill_min_s = 900.0
     try:
         gap_fill_min_s = float(_load_config().get("cloud", {})
@@ -12547,6 +12666,8 @@ def _run_schedule_bg(items: list, source: str = "manual",
             if not _tonight_allows_observing():
                 logger.info("Schedule: stopping — tonight's intent says stop (%s)",
                             _tonight_intent().get("reason", ""))
+                stop_reason = ("tonight's intent says stop: "
+                               f"{_tonight_intent().get('reason', '')}")
                 break
             # A bounded research block hands the rest of the night to imaging.
             if _research_window_expired() and _pick_imaging_target() is not None:
@@ -12562,6 +12683,8 @@ def _run_schedule_bg(items: list, source: str = "manual",
                 # two hours of research and then a picture got the research and
                 # a parked telescope.
                 imaging_handoff = True
+                stop_reason = ("the research block ended and the rest of the "
+                               "night was released for imaging")
                 break
             # ── Gap fill: a dead wait before this item's start time is spent
             # on an alternate that fits, instead of sleeping (cloud plans only;
@@ -12588,7 +12711,7 @@ def _run_schedule_bg(items: list, source: str = "manual",
             if _sched_cancelled() or not _tonight_allows_observing():
                 break
             try:
-                _run_schedule_observation(idx, item)
+                _run_schedule_item(idx, item)
             except Exception as exc:
                 # A single bad observation must not abort the whole night.
                 logger.error("Schedule: observation %d (%s) failed: %s",
@@ -12622,11 +12745,19 @@ def _run_schedule_bg(items: list, source: str = "manual",
                 fill_idx += 1
     except Exception as exc:
         logger.error("Schedule crashed: %s", exc)
+        stop_reason = f"the schedule crashed: {exc}"
         with _sched_lock:
             _sched_state["error"] = str(exc)
         _telemetry.event("schedule_crashed", severity="error",
                          detail={"error": str(exc)[:300]})
     finally:
+        if _sched_cancelled():
+            stop_reason = "the run was cancelled or aborted before this target"
+        elif not stop_reason and not _tonight_allows_observing():
+            stop_reason = ("tonight's intent says stop: "
+                           f"{_tonight_intent().get('reason', '')}")
+        _record_unrun_items(
+            items, stop_reason or "the run ended before this target")
         with _sched_lock:
             _sched_state["running"] = False
             _sched_state["current_phase"] = (

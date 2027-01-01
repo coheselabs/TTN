@@ -883,6 +883,12 @@ def register(server, agent: AgentClient) -> None:
 
         ``abort_latched`` is true while an abort holds unattended plans and
         interrupts; ``interrupts_queued`` counts interrupts waiting to run.
+
+        Each entry in ``items`` gets an ``outcome`` (observed, partial,
+        skipped, failed, cancelled, not_observed or not_run) once the run is
+        past it; for anything but observed, tell the person its ``reason``.
+        ``tracking_warning`` means a frame had trailed stars: say so and pass
+        on what it advises.
         """
         return agent.get("/api/schedule/status")
 
