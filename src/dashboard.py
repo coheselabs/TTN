@@ -63,6 +63,7 @@ from src.cloud_communicator import CloudCommunicator
 from src import telemetry as _telemetry
 from src.node_supervisor import NodeSupervisor
 from src import setup_assistant
+from src import aavso_session
 from src.commissioning import CommissioningManager
 from src import seestar_smb
 from src.atomic_write import atomic_write_text
@@ -10066,6 +10067,12 @@ _AAVSO_SKIP_MESSAGES = (
 )
 
 
+_AAVSO_SIGN_IN_FAILURES = ("sign-in did not complete", "not signed in",
+                           "session expired")
+_AAVSO_SIGN_IN_OFFER = ("Ask me to open the AAVSO sign-in window and sign in "
+                        "there, on the telescope's computer.")
+
+
 def _aavso_user_advice(status: str, raw: str) -> Optional[str]:
     """What to tell a beginner when a measurement did not reach AAVSO (#369).
 
@@ -10074,6 +10081,13 @@ def _aavso_user_advice(status: str, raw: str) -> Optional[str]:
     """
     raw = " ".join(str(raw or "").split()).lower()
     saved = "The measurement is saved on this computer. "
+    needs_sign_in = (
+        (status == "skipped" and raw.startswith("credentials not configured"))
+        or (status == "error" and any(s in raw for s in _AAVSO_SIGN_IN_FAILURES)))
+    if needs_sign_in and aavso_session.helper_app():
+        return ("The measurement was not sent because this telescope's computer "
+                "is not signed in to AAVSO. " + saved + _AAVSO_SIGN_IN_OFFER +
+                " Then ask me to send it again.")
     if status == "rejected":
         return ("AAVSO did not accept this measurement. " + saved +
                 "Sending it again unchanged is unlikely to help; you can report "
@@ -10093,8 +10107,7 @@ def _aavso_user_advice(status: str, raw: str) -> Optional[str]:
     if raw.startswith("observer_code not configured"):
         return ("The measurement was not sent because no AAVSO observer code is "
                 "set. Once your observer code is added, it can be sent.")
-    if any(s in raw for s in ("sign-in did not complete", "not signed in",
-                              "session expired")):
+    if any(s in raw for s in _AAVSO_SIGN_IN_FAILURES):
         return ("The telescope's computer could not sign in to AAVSO, so the "
                 "measurement was not sent. " + saved + "There is nothing you "
                 "need to do tonight. Trying again may not work until the AAVSO "
@@ -10182,14 +10195,20 @@ def api_aavso_check():
     aavso_cfg = dict(cfg.get("aavso") or {})
     observer_code = str(aavso_cfg.get("observer_code") or "").upper().strip()
     from src import aavso_webobs
-    result = aavso_webobs.check_access(aavso_cfg)
+    result = aavso_webobs.check_access(aavso_session.with_saved_session(aavso_cfg))
     ready = result.status == "ready"
     if ready:
         message = "AAVSO sign-in works: signed in to WebObs 2.0 and found the upload form"
     else:
         reason = _aavso_safe_reason(result.message) or "sign-in check failed"
         message = f"AAVSO sign-in is not working: {reason}"
+    advice = {}
+    if (not ready and aavso_session.helper_app()
+            and any(s in result.message for s in _AAVSO_SIGN_IN_FAILURES)):
+        message = "AAVSO sign-in is not working: not signed in to AAVSO"
+        advice = {"tell_the_user": _AAVSO_SIGN_IN_OFFER}
     return jsonify({
+        **advice,
         "ok": ready,
         "sign_in_working": ready,
         "observer_code": observer_code or None,
@@ -10197,6 +10216,59 @@ def api_aavso_check():
         "message": message,
         "uploaded": False,
     })
+
+
+@app.route("/api/aavso/signin", methods=["POST"])
+def api_aavso_signin():
+    """Open the AAVSO sign-in window on this computer (issue #385).
+
+    The owner signs in there themselves. Nothing is uploaded or submitted.
+    """
+    port = request.environ.get("SERVER_PORT") or "5173"
+    opened = aavso_session.open_window(f"http://127.0.0.1:{int(port)}/api/aavso/session")
+    if opened:
+        message = ("A window called Sign in to AAVSO opened on the telescope's "
+                   "computer. Sign in there; it closes once the sign-in works.")
+    else:
+        message = ("This install cannot show the AAVSO sign-in window. It comes "
+                   "with the installed macOS app, from the release that adds it.")
+    return jsonify({"ok": opened, "window_opened": opened, "message": message})
+
+
+@app.route("/api/aavso/session", methods=["POST"])
+def api_aavso_session():
+    """The sign-in window hands over its AAVSO cookies.
+
+    Kept only if they really reach the upload page. Never logged or echoed.
+    """
+    from src import aavso_webobs
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not aavso_session.token_ok(data.get("token")):
+        return jsonify({"ok": False, "message": "This sign-in window has expired. "
+                        "Close it and open a new one."}), 403
+    cookie = aavso_session.cookie_string(data.get("cookies"))
+    if not cookie:
+        return jsonify({"ok": False, "message": "AAVSO gave no sign-in to keep."})
+    aavso_cfg = dict(_load_config().get("aavso") or {})
+    # The cookie must work by itself, not lean on a configured password.
+    aavso_cfg.update(session_cookie=cookie, username="", password="")
+    result = aavso_webobs.check_access(aavso_cfg)
+    if result.status != "ready":
+        reason = ("AAVSO still asks this computer's software for a sign-in or a "
+                  "human check")
+        if result.message.startswith("connection error"):
+            reason = "AAVSO could not be reached"
+        return jsonify({"ok": False, "message": reason + ", so nothing was saved."})
+    try:
+        aavso_session.save_cookie(cookie)
+    except Exception:
+        logger.error("Could not save the AAVSO sign-in")
+        return jsonify({"ok": False, "message": "The sign-in could not be saved "
+                        "on this computer."})
+    aavso_session.end_window()
+    logger.info("AAVSO sign-in saved from the sign-in window")
+    return jsonify({"ok": True, "message": "The telescope can now reach the AAVSO "
+                    "upload page. Nothing was submitted."})
 
 
 @app.route("/api/aavso/submit", methods=["POST"])

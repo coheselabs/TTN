@@ -313,6 +313,20 @@ def register(server, agent: AgentClient) -> None:
         """
         return agent.get("/api/aavso/check", timeout=120.0)
 
+    @server.tool()
+    def node_aavso_signin() -> dict:
+        """Open a window on the telescope's computer where the owner signs in
+        to AAVSO.
+
+        Use this when the AAVSO sign-in is missing, expired or failing. Do not
+        ask the owner to edit config.yaml or copy a cookie, and never ask for
+        their AAVSO password: they type it into that window themselves. The
+        window closes once the sign-in works; confirm with
+        node_aavso_signin_check. Nothing is uploaded or submitted. If
+        window_opened is false, pass on the message.
+        """
+        return agent.post("/api/aavso/signin", {}, timeout=60.0)
+
     @server.tool(annotations=READ_ONLY)
     def node_config() -> dict:
         """This node's parsed config.yaml.
