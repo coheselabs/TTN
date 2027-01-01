@@ -134,11 +134,14 @@ class ControlLock:
         self.default_ttl_s = clamp_ttl(ttl_s)
         #: Off means every request goes through, as before the lock existed.
         self.enabled = True
+        #: Auto-park & stop tracking if a controlling session vanishes mid-run (#388).
+        self.auto_park_on_idle = True
         self._monotonic = monotonic
         self._wall = wall
         self._mutex = threading.Lock()
         self._holder: Optional[dict] = None
         self._last_event: Optional[dict] = None
+        self._pending_expiry: Optional[dict] = None
 
     # ── internals (call with _mutex held) ─────────────────────────────────
     def _expire_locked(self) -> None:
@@ -148,6 +151,7 @@ class ControlLock:
                            "request from it", h["client"], _duration(h["ttl_s"]))
             self._last_event = {"event": "expired", "client": h["client"],
                                 "at": _iso(self._wall())}
+            self._pending_expiry = dict(self._last_event)
             self._holder = None
 
     def _renew_locked(self) -> None:
@@ -169,6 +173,7 @@ class ControlLock:
                     "last request)", client, how, _duration(ttl_s))
         self._last_event = {"event": "taken", "client": client, "how": how,
                             "at": _iso(now_w)}
+        self._pending_expiry = None
 
     def _snapshot_locked(self, client: str = "") -> dict:
         h = self._holder
@@ -188,6 +193,7 @@ class ControlLock:
                 "default_ttl_s": self.default_ttl_s,
             }
         out["enabled"] = self.enabled
+        out["auto_park_on_idle"] = self.auto_park_on_idle
         out["you"] = client or None
         out["you_hold_it"] = bool(h is not None and client and h["client"] == client)
         if self._last_event:
@@ -219,6 +225,7 @@ class ControlLock:
         settings = settings if isinstance(settings, dict) else {}
         self.enabled = bool(settings.get("enabled", True))
         self.default_ttl_s = clamp_ttl(settings.get("ttl_s"), DEFAULT_TTL_S)
+        self.auto_park_on_idle = bool(settings.get("auto_park_on_idle", True))
 
     def reset(self) -> None:
         """Forget the holder and the last event, as a fresh start would.
@@ -229,6 +236,15 @@ class ControlLock:
         with self._mutex:
             self._holder = None
             self._last_event = None
+            self._pending_expiry = None
+
+    def consume_expired(self) -> Optional[dict]:
+        """Return and clear the most recent idle-expiry event, if any (#388)."""
+        with self._mutex:
+            self._expire_locked()
+            ev = self._pending_expiry
+            self._pending_expiry = None
+            return ev
 
     def status(self, client: str = "") -> dict:
         with self._mutex:
