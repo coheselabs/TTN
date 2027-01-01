@@ -13,6 +13,7 @@ sys.path.insert(0, str(__import__('pathlib').Path(__file__).parent.parent))
 
 import base64
 import collections
+import contextlib
 import copy
 import io
 import json
@@ -1775,6 +1776,15 @@ _last_image_lock = threading.Lock()
 # concurrently.  Read-only polling (the poller loop) and abort/emergency-park
 # intentionally do NOT take this lock — they must be able to interrupt.
 _device_lock = threading.RLock()
+
+# Issue #367: a command that starts motion must not queue behind a busy or
+# stuck lock holder. The caller gives up (the MCP client after 8-120 s) and the
+# request would still move the mount whenever the lock came free. Keep these
+# below the matching client timeouts. Stops, park and arm close keep waiting:
+# running those late is safe.
+_DEVICE_LOCK_WAIT_S = 10.0
+_DEVICE_LOCK_SLEW_WAIT_S = 60.0
+_DEVICE_LOCK_READ_WAIT_S = 5.0
 
 # Set to request cancellation of an in-flight manual exposure.  Cleared at the
 # start of each manual exposure.
@@ -7998,22 +8008,35 @@ def api_unpark():
     if _tel is None:
         return jsonify({"error": "Telescope not connected"}), 400
 
+    admitted = threading.Event()
+    refused: list = []
+
     def _do():
-        with _state_lock:
-            _state["telescope"]["busy"] = True
         try:
-            with _device_lock:
-                tel = _tel
-                tel.unpark()
-                _publish_park_state(tel)
+            with _device_lock_within(_DEVICE_LOCK_WAIT_S):
+                admitted.set()
+                with _state_lock:
+                    _state["telescope"]["busy"] = True
+                try:
+                    tel = _tel
+                    tel.unpark()
+                    _publish_park_state(tel)
+                finally:
+                    with _state_lock:
+                        _state["telescope"]["busy"] = False
             logger.info("Unpark complete — mount ready")
+        except _DeviceBusy as exc:
+            refused.append(exc)
         except Exception as exc:
             logger.error("Unpark failed: %s", exc)
         finally:
-            with _state_lock:
-                _state["telescope"]["busy"] = False
+            admitted.set()
 
     threading.Thread(target=_do, daemon=True, name="tel-unpark").start()
+    # Set as soon as the lock is ours, or once the wait for it has given up.
+    admitted.wait()
+    if refused:
+        return _device_busy_response(refused[0])
     logger.info("Unpark commanded")
     return jsonify({"ok": True})
 
@@ -8158,7 +8181,13 @@ def _command_arm_telescope(action: str, tel):
 
     def _do():
         try:
-            with _device_lock:
+            # Opening is refused rather than queued; closing waits its turn.
+            with (_device_lock_within(_DEVICE_LOCK_WAIT_S)
+                  if action == "open" else _device_lock):
+                with _state_lock:
+                    outcome["started"] = True
+                    _state["telescope"]["arm_busy"] = True
+                    _state["telescope"]["arm_state"] = 2  # moving
                 if action == "open":
                     # A Seestar can accept Unpark and leave the arm closed.
                     tel.unpark()
@@ -8188,6 +8217,9 @@ def _command_arm_telescope(action: str, tel):
                             getattr(tel, "last_park_detail", None)
                             or result or "the telescope did not park")
                 _publish_park_state(tel)
+        except _DeviceBusy as exc:
+            outcome["busy"] = exc
+            return  # nothing started: the arm state is someone else's
         except Exception as exc:  # noqa: BLE001 - reported to the caller
             outcome["error"] = str(exc)
         with _state_lock:
@@ -8195,13 +8227,12 @@ def _command_arm_telescope(action: str, tel):
             # The arm may be part-way; do not claim a position we did not see.
             _state["telescope"]["arm_state"] = outcome.get("arm_state")
 
-    with _state_lock:
-        _state["telescope"]["arm_busy"] = True
-        _state["telescope"]["arm_state"] = 2  # moving
     t = threading.Thread(target=_do, daemon=True, name="seestar-arm")
     t.start()
     logger.info("Arm %s commanded through telescope Park/Unpark", action)
     t.join(timeout=_ARM_REPLY_WAIT_S)
+    if "busy" in outcome:
+        return _device_busy_response(outcome["busy"])
     if "arm_state" in outcome:
         return jsonify({"ok": True, "started": True,
                         "arm_state": outcome["arm_state"]})
@@ -8209,6 +8240,16 @@ def _command_arm_telescope(action: str, tel):
         logger.error("Arm %s failed: %s", action, outcome["error"])
         return jsonify({"error": f"Arm {action} failed: {outcome['error']}",
                         "arm_state": None}), 502
+    if not outcome.get("started"):
+        with _state_lock:
+            arm_state = _state["telescope"]["arm_state"]
+        return jsonify({
+            "ok": True, "started": False, "queued": True,
+            "arm_state": arm_state,
+            "message": (f"The arm has not started to {action}: the telescope "
+                        f"is busy with another operation. It will {action} "
+                        f"when that ends. Check node_status before relying "
+                        f"on it.")})
     # Still moving: the command was accepted; node_status shows arm_state 2.
     return jsonify({"ok": True, "started": True, "arm_state": 2})
 
@@ -8343,8 +8384,10 @@ def api_telescope_site_time():
     if _tel is None:
         return jsonify({"error": "Telescope not connected"}), 400
     try:
-        with _device_lock:
+        with _device_lock_within(_DEVICE_LOCK_READ_WAIT_S):
             reading = _tel.read_site_and_time()
+    except _DeviceBusy as exc:
+        return _device_busy_response(exc)
     except Exception as exc:
         logger.warning("Mount site/time read failed: %s", exc)
         return jsonify({"error": "Unable to read mount site/time"}), 500
@@ -8468,7 +8511,7 @@ def api_telescope_sync():
                     "error": "Science capture active — refusing mount sync",
                     "blocked": True,
                 }), 409
-            with _device_lock:
+            with _device_lock_within(_DEVICE_LOCK_WAIT_S):
                 # Fail closed: unlike the slew routes, an unreadable or null
                 # motion state is a refusal, not a pass. Read the raw value:
                 # Telescope.is_slewing() coerces None to False.
@@ -8582,8 +8625,12 @@ def api_tracking():
             "retryable": True,
         }), 409
     try:
-        with _device_lock:
+        # Turning tracking off is a stop, which is worth sending however late.
+        with (_device_lock_within(_DEVICE_LOCK_WAIT_S)
+              if enabled else _device_lock):
             _tel.set_tracking(enabled)
+    except _DeviceBusy as exc:
+        return _device_busy_response(exc)
     except Exception:
         logger.exception("Set tracking failed")
         return jsonify({
@@ -8611,6 +8658,31 @@ class _MountAlreadySlewing(Exception):
     pass
 
 
+class _DeviceBusy(Exception):
+    pass
+
+
+@contextlib.contextmanager
+def _device_lock_within(wait_s: float):
+    """Hold ``_device_lock``, or raise _DeviceBusy after ``wait_s`` seconds."""
+    if not _device_lock.acquire(timeout=wait_s):
+        raise _DeviceBusy(
+            f"The telescope is still busy with another operation after "
+            f"{wait_s:.0f}s, so this command was not sent and will not run "
+            f"later. Check node_status (telescope.slewing, camera.exposing) "
+            f"and node_logs, then try again. If nothing is running and this "
+            f"keeps happening, restart NodeAgent.")
+    try:
+        yield
+    finally:
+        _device_lock.release()
+
+
+def _device_busy_response(exc: Exception):
+    logger.warning("Device command refused: %s", exc)
+    return jsonify({"error": str(exc), "busy": True, "retryable": True}), 409
+
+
 def _check_mount_idle_for_slew() -> None:
     """Check live motion while the caller holds the device lock."""
     try:
@@ -8623,6 +8695,8 @@ def _check_mount_idle_for_slew() -> None:
 
 
 def _slew_busy_response(exc: Exception):
+    if isinstance(exc, _DeviceBusy):
+        return _device_busy_response(exc)
     # The driver may detect motion before its Slewing property reflects it.
     driver_message = str(exc)
     if not isinstance(exc, _MountAlreadySlewing) and "equipment is moving" not in driver_message.lower():
@@ -8806,7 +8880,7 @@ def api_slew():
 
         logger.info("Slewing: Alt=%.1f°  Az=%.1f°", alt, az)
         try:
-            with _device_lock:
+            with _device_lock_within(_DEVICE_LOCK_SLEW_WAIT_S):
                 _check_mount_idle_for_slew()
                 _sync_mount_site_time("slew")
                 # An Alt-Az goto has no RA/Dec record of its own; replace the
@@ -8834,7 +8908,7 @@ def api_slew():
                 eq = coord.icrs
                 ra_h = float(eq.ra.deg) / 15.0
                 dec_d = float(eq.dec.deg)
-                with _device_lock:
+                with _device_lock_within(_DEVICE_LOCK_SLEW_WAIT_S):
                     _check_mount_idle_for_slew()
                     _mark_pending_goto("api_slew_altaz")
                     _tel.begin_slew(ra_h, dec_d)
@@ -8875,7 +8949,7 @@ def api_slew():
 
         logger.info("Slewing: RA=%.4f h  Dec=%.4f°", ra, dec)
         try:
-            with _device_lock:
+            with _device_lock_within(_DEVICE_LOCK_SLEW_WAIT_S):
                 _check_mount_idle_for_slew()
                 _sync_mount_site_time("slew")
                 _tel.begin_slew(ra, dec)
@@ -8964,9 +9038,11 @@ def api_nudge():
         return jsonify({"error": msg, "blocked": True}), 403
 
     try:
-        with _device_lock:
+        with _device_lock_within(_DEVICE_LOCK_WAIT_S):
             _tel.begin_slew(new_ra, new_dec)
             _remember_commanded_slew(new_ra, new_dec, label="nudge")
+    except _DeviceBusy as exc:
+        return _device_busy_response(exc)
     except Exception as exc:
         logger.error("Nudge slew failed: %s", exc)
         logger.exception("Nudge slew failed")
@@ -8996,7 +9072,9 @@ def api_move_axis():
     except (TypeError, ValueError):
         return jsonify({"error": "Invalid parameters"}), 400
     try:
-        with _device_lock:
+        # A zero rate is a stop, which is worth sending however late.
+        with (_device_lock_within(_DEVICE_LOCK_WAIT_S)
+              if ra_rate or dec_rate else _device_lock):
             # A hand-driven move has no target to return to, so drop the old
             # one first (even if only one axis then accepts); the next manual
             # expose guards wherever the mount ends.
@@ -9004,6 +9082,8 @@ def api_move_axis():
             _tel.move_axis(0, ra_rate)
             _tel.move_axis(1, dec_rate)
         return jsonify({"ok": True})
+    except _DeviceBusy as exc:
+        return _device_busy_response(exc)
     except Exception as exc:
         logger.error("MoveAxis failed: %s", exc)
         logger.exception("Move-axis command failed")
