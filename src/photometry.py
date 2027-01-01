@@ -599,6 +599,8 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
             pointing_offset_deg=(round(pointing_offset_deg, 3)
                                  if pointing_offset_deg is not None else None),
             wcs_source=wcs_source, **solved_center,
+            azimuth_error_deg=(round(azimuth_off, 1)
+                               if azimuth_off is not None else None),
             n_comp_candidates=len(comp_stars),
             vsp_id=vsp_id,
             override_auid=override_auid or None,
